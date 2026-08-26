@@ -159,20 +159,6 @@ input::placeholder {
   gap: 10px;
 }
 
-.product-mark {
-  display: grid;
-  width: 34px;
-  height: 34px;
-  flex: none;
-  place-items: center;
-  border: 1px solid #3f789f;
-  border-radius: 8px;
-  color: #f4f7f8;
-  background: #17618f;
-  font-size: 17px;
-  font-weight: 700;
-}
-
 .product-name {
   display: grid;
   flex: none;

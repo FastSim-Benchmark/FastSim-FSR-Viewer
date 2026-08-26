@@ -190,7 +190,7 @@ def test_viewer_uses_the_shared_fastsim_workstation_visual_language() -> None:
     ):
         assert token in theme
     assert 'font-family: "Noto Sans CJK SC", "Segoe UI", Arial, sans-serif' in theme
-    assert 'class="product-mark"' in page
+    assert 'class="product-mark"' not in page
     assert 'id="recording-summary" class="recording-summary"' in page
     assert 'class="status-strip recording-metrics"' in page
     assert page.count('class="recording-metric') >= 4
