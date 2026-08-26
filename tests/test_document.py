@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from fastsim_fsr_viewer import FSRDocument, RangeQuery, ViewerInputError, ViewerStateError
+
+from ._fixture import DIGEST_A, DIGEST_B, focal_from_horizontal_fov, write_fixture
+
+
+def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        summary = document.inspect()
+        assert summary["integrity"]["validated"] is True
+        assert summary["integrity"]["primary_integrity"] == "degraded"
+        assert summary["integrity"]["command_replayable"] is True
+        assert summary["counts"]["gaps"] == 1
+        assert summary["gaps"]["details"][0]["reason"] == "drop_oldest"
+        streams = {item["stream_id"]: item for item in summary["streams"]}
+        assert streams["cameras.overview.rgb"]["record_count"] == 2
+        assert streams["observations.numeric"]["gap_count"] == 1
+        assert streams["observations.numeric"]["kind"] == "observation"
+        assert streams["observations.numeric"]["payload_codec"] == "fastsim-observation-json-v1"
+        assert streams["control.applied"]["kind"] == "control.applied"
+        assert streams["control.applied"]["payload_codec"] == "fastsim-applied-control-frame-json-v1"
+        assert streams["control.results"]["kind"] == "control.results"
+        assert document._replay is None  # noqa: SLF001 - proves the lazy boundary
+
+
+def test_timeline_is_globally_ordered_filtered_and_cursor_paginated(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        page = document.timeline(query=RangeQuery(generation=1, start_tick=1, end_tick=2), limit=4)
+        sequences = [item["record_sequence"] for item in page["items"]]
+        assert sequences == sorted(sequences)
+        assert page["has_more"] is True
+        following = document.timeline(
+            query=RangeQuery(generation=1, start_tick=1, end_tick=2, after_record_sequence=sequences[-1]),
+            limit=20,
+        )
+        assert all(item["record_sequence"] > sequences[-1] for item in following["items"])
+        assert any(item["kind"] == "gap" for item in page["items"] + following["items"])
+
+
+def test_typed_numeric_control_lifecycle_and_record_reads(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        series = document.numeric_series("observations.numeric", field="values.robot.joint_position")
+        assert series["samples"][0]["value"] == [0.1, 0.2, 0.3]
+        authored = next(item for item in document.timeline(stream_ids=("control.authored",))["items"])
+        value = document.record("control.authored", authored["record_sequence"])
+        assert value["value"]["chunk_id"] == "c1"
+        lifecycle = document.decoded_range("run.lifecycle")
+        assert [item.decoded["event_kind"] for item in lifecycle] == ["started", "terminal_semantic_cut"]
+
+
+def test_camera_frame_and_dynamic_record_level_calibration(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        cameras = document.camera_summaries()
+        assert cameras[0]["camera"] == "overview"
+        assert cameras[0]["initial_calibration_digest"] == DIGEST_A
+        png, frame = document.camera_frame("overview", generation=1, tick=2, mode="exact")
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
+        assert frame["generation"] == 1 and frame["tick"] == 2
+        calibration = document.camera_calibration("overview", generation=1, tick=2)
+        assert calibration["calibration_digest"] == DIGEST_B
+        assert calibration["profile"]["horizontal_fov_degrees"] == 65.0
+        assert calibration["intrinsics"][0] == pytest.approx(focal_from_horizontal_fov(320, 65.0))
+        assert calibration["translation"] == pytest.approx([2.2, -2.2, 1.6])
+
+
+def test_camera_calibration_fails_closed_when_same_tick_extrinsics_are_missing(tmp_path: Path) -> None:
+    source = write_fixture(tmp_path / "missing-pose.fsr", omit_second_pose=True)
+    with FSRDocument.open(source) as document, pytest.raises(ViewerInputError, match="committed tick"):
+        document.camera_calibration("overview", generation=1, tick=2)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "focal", "message"),
+    (
+        ({"calibration_digest": DIGEST_A}, None, "profile digest"),
+        ({"width_px": 321}, None, "dimensions"),
+        ({"projection_model": "orthographic"}, None, "projection_model"),
+        ({"pixel_convention": "corner"}, None, "pixel_convention"),
+        ({"optical_frame_convention": "opengl"}, None, "optical_frame_convention"),
+        ({}, 100.0, "horizontal field of view"),
+    ),
+)
+def test_camera_calibration_profile_and_intrinsics_must_be_internally_consistent(
+    tmp_path: Path,
+    overrides: dict[str, object],
+    focal: float | None,
+    message: str,
+) -> None:
+    source = write_fixture(
+        tmp_path / "bad-calibration.fsr",
+        second_profile_overrides=overrides,
+        second_focal_override=focal,
+    )
+    with FSRDocument.open(source) as document, pytest.raises(ViewerInputError, match=message):
+        document.camera_calibration("overview", generation=1, tick=2)
+
+
+def test_corruption_symlink_and_use_after_close_fail_closed(tmp_path: Path) -> None:
+    source = write_fixture(tmp_path / "run.fsr")
+    link = tmp_path / "link.fsr"
+    link.symlink_to(source)
+    with pytest.raises(ViewerInputError, match="cannot open"):
+        FSRDocument.open(link)
+    corrupt = tmp_path / "corrupt.fsr"
+    payload = bytearray(source.read_bytes())
+    payload[-80] ^= 1
+    corrupt.write_bytes(payload)
+    with pytest.raises(ViewerInputError, match="integrity"):
+        FSRDocument.open(corrupt)
+    document = FSRDocument.open(source)
+    document.close()
+    document.close()
+    with pytest.raises(ViewerStateError, match="closed"):
+        document.inspect()
+
+
+def test_manifest_external_uri_is_plain_text_and_never_resolved(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = write_fixture(tmp_path / "run.fsr", external_uri=True)
+
+    def forbidden(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("network resolution must never occur")
+
+    monkeypatch.setattr("socket.getaddrinfo", forbidden)
+    with FSRDocument.open(source) as document:
+        manifest = document.inspect()["manifest"]
+    assert manifest["asset_provenance"]["source"] == "https://example.invalid/never-fetch"

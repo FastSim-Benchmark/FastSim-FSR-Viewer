@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=FastSim FSR Viewer
+Comment=Inspect a FastSim recording without launching a simulator
+Exec=@EXEC@
+Icon=org.fastsim.FSRViewer
+Terminal=false
+NoDisplay=false
+MimeType=application/x-fastsim-recording;
+Categories=Development;Science;

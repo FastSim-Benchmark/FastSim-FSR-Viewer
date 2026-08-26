@@ -1,0 +1,44 @@
+from __future__ import annotations
+
+import ast
+import tomllib
+from pathlib import Path
+
+
+def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency() -> None:
+    root = Path(__file__).parents[1]
+    forbidden = ("fastsim.", "fastsim_runtime", "unirobosim", "isaaclab", "omni", "mujoco", "pybullet")
+    for path in (root / "src" / "fastsim_fsr_viewer").rglob("*.py"):
+        tree = ast.parse(path.read_text(), filename=str(path))
+        imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imports.extend(alias.name for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imports.append(node.module)
+        assert not [name for name in imports if name.startswith(forbidden)], (path, imports)
+    static = "\n".join(
+        path.read_text()
+        for path in (root / "src" / "fastsim_fsr_viewer" / "static").glob("*.*")
+        if path.suffix != ".svg"
+    )
+    assert "http://" not in static
+    assert "https://" not in static
+
+
+def test_runtime_dependencies_are_exactly_the_two_sdk_free_public_packages() -> None:
+    pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text()
+    dependency_block = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
+    assert dependency_block.count('"') == 4
+    assert "fastsim-recording-format==0.1.1" in dependency_block
+    assert "fastsim-plugin-replay==0.2.8" in dependency_block
+
+
+def test_public_console_script_and_compatibility_aliases_share_one_entrypoint() -> None:
+    pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
+    scripts = pyproject["project"]["scripts"]
+    assert scripts == {
+        "fastsim-fsr-view": "fastsim_fsr_viewer.cli:main",
+        "fsr-view": "fastsim_fsr_viewer.cli:main",
+        "fsr_viewer": "fastsim_fsr_viewer.cli:main",
+    }

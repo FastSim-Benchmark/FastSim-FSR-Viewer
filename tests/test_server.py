@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import threading
+import time
+import tracemalloc
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from fastsim_fsr_viewer import FSRDocument
+from fastsim_fsr_viewer import server as server_module
+from fastsim_fsr_viewer.server import ViewerService
+
+from ._fixture import DIGEST_B, write_bulk_observation_fixture, write_fixture
+
+TOKEN = "t" * 43
+
+
+def request(service: ViewerService, path: str, *, token: str | None = TOKEN) -> urllib.response.addinfourl:
+    host, port = service.address
+    request = urllib.request.Request(f"http://{host}:{port}{path}")
+    if token is not None:
+        request.add_header("X-FSR-Viewer-Token", token)
+    return urllib.request.urlopen(request, timeout=5)
+
+
+def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Path) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    try:
+        with request(service, "/") as response:
+            html = response.read().decode()
+            assert "FSR Viewer" in html
+            assert "https://" not in html
+            assert "default-src 'self'" in response.headers["Content-Security-Policy"]
+        with request(service, "/api/v1/inspect") as response:
+            inspect = json.load(response)
+            assert inspect["integrity"]["validated"] is True
+            assert response.headers.get("Access-Control-Allow-Origin") is None
+        with request(service, "/api/v1/timeline?generation=1&start_tick=1&end_tick=2&limit=50") as response:
+            timeline = json.load(response)
+            assert timeline["items"]
+        with request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact") as response:
+            assert response.headers["Content-Type"] == "image/png"
+            assert response.read().startswith(b"\x89PNG")
+        with request(service, "/api/v1/calibration?camera=overview&generation=1&tick=2") as response:
+            assert json.load(response)["calibration_digest"] == DIGEST_B
+        with request(
+            service,
+            "/api/v1/export?format=jsonl&stream=observations.numeric&generation=1&limit=10",
+        ) as response:
+            assert response.headers["Content-Disposition"].endswith('"observations_numeric.jsonl"')
+            assert b"robot.joint_position" in response.read()
+    finally:
+        service.close()
+    assert document.closed is True
+
+
+def test_api_requires_token_and_rejects_dns_rebinding_host(tmp_path: Path) -> None:
+    service = ViewerService(FSRDocument.open(write_fixture(tmp_path / "run.fsr")), token=TOKEN)
+    service.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as unauthorized:
+            request(service, "/api/v1/inspect", token=None)
+        assert unauthorized.value.code == 401
+        host, port = service.address
+        connection = http.client.HTTPConnection(host, port, timeout=5)
+        connection.request("GET", "/api/v1/inspect", headers={"Host": "attacker.example", "X-FSR-Viewer-Token": TOKEN})
+        response = connection.getresponse()
+        assert response.status == 400
+        response.read()
+        connection.close()
+    finally:
+        service.close()
+
+
+def test_non_loopback_bind_is_rejected_and_close_releases_port(tmp_path: Path) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    with pytest.raises(ValueError, match="loopback"):
+        ViewerService(document, host="0.0.0.0", token=TOKEN)
+    document.close()
+
+    service = ViewerService(FSRDocument.open(write_fixture(tmp_path / "run2.fsr")), token=TOKEN)
+    service.start()
+    host, port = service.address
+    service.close()
+    probe = socket.socket()
+    try:
+        probe.bind((host, port))
+    finally:
+        probe.close()
+
+
+def test_close_drains_an_inflight_document_request_before_closing_ports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    original = document.camera_frame
+    entered = threading.Event()
+    release = threading.Event()
+    outcome: list[bytes | BaseException] = []
+
+    def blocked_camera_frame(*args, **kwargs):
+        entered.set()
+        if not release.wait(timeout=5):
+            raise AssertionError("test did not release camera read")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(document, "camera_frame", blocked_camera_frame)
+    baseline_threads = set(threading.enumerate())
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    host, port = service.address
+
+    def fetch() -> None:
+        try:
+            with request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact") as response:
+                outcome.append(response.read())
+        except BaseException as error:
+            outcome.append(error)
+
+    client = threading.Thread(target=fetch, name="viewer-test-inflight-client")
+    client.start()
+    assert entered.wait(timeout=3)
+    closer = threading.Thread(target=service.close, name="viewer-test-closer")
+    closer.start()
+    time.sleep(0.1)
+    assert closer.is_alive()
+    assert document.closed is False
+    release.set()
+    client.join(timeout=5)
+    closer.join(timeout=5)
+    assert not client.is_alive() and not closer.is_alive()
+    assert len(outcome) == 1 and isinstance(outcome[0], bytes) and outcome[0].startswith(b"\x89PNG")
+    assert document.closed is True
+    assert not [thread for thread in threading.enumerate() if thread not in baseline_threads and thread.is_alive()]
+    with pytest.raises(OSError), socket.create_connection((host, port), timeout=0.2):
+        pass
+
+
+def test_partial_request_body_shutdown_is_bounded_and_silent(tmp_path: Path, capsys) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    baseline_threads = set(threading.enumerate())
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    host, port = service.address
+    client = socket.create_connection((host, port), timeout=2)
+    request_head = (
+        f"POST /api/v1/shutdown HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        f"X-FSR-Viewer-Token: {TOKEN}\r\nContent-Length: 100\r\n\r\nx"
+    ).encode("ascii")
+    client.sendall(request_head)
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with service._server._request_state:  # noqa: SLF001 - deterministic concurrency gate
+            if service._server._active_requests:  # noqa: SLF001
+                break
+        time.sleep(0.01)
+    closer = threading.Thread(target=service.close, name="viewer-test-partial-close")
+    started = time.monotonic()
+    closer.start()
+    closer.join(timeout=3)
+    elapsed = time.monotonic() - started
+    client.close()
+    assert not closer.is_alive()
+    assert elapsed < 2.5
+    assert document.closed is True
+    assert "Traceback" not in capsys.readouterr().err
+    assert not [thread for thread in threading.enumerate() if thread not in baseline_threads and thread.is_alive()]
+
+
+def test_many_stream_query_is_structured_and_does_not_disconnect(tmp_path: Path) -> None:
+    service = ViewerService(FSRDocument.open(write_fixture(tmp_path / "run.fsr")), token=TOKEN)
+    service.start()
+    try:
+        streams = "&".join("stream=control.authored" for _ in range(65))
+        with request(service, f"/api/v1/timeline?{streams}&limit=10") as response:
+            payload = json.load(response)
+            assert response.status == 200
+            assert payload["items"]
+    finally:
+        service.close()
+
+
+def test_http_export_spools_to_disk_and_peak_memory_is_below_payload(tmp_path: Path, monkeypatch) -> None:
+    source = write_bulk_observation_fixture(tmp_path / "bulk.fsr", count=96, value_bytes=128 << 10)
+    document = FSRDocument.open(source)
+    created = []
+    original_spool = server_module.tempfile.SpooledTemporaryFile
+
+    def tracked_spool(*args, **kwargs):
+        port = original_spool(*args, **kwargs)
+        created.append(port)
+        return port
+
+    monkeypatch.setattr(server_module.tempfile, "SpooledTemporaryFile", tracked_spool)
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    total = 0
+    tracemalloc.start()
+    try:
+        with request(
+            service,
+            "/api/v1/export?format=jsonl&stream=observations.bulk&generation=1&limit=96",
+        ) as response:
+            while True:
+                chunk = response.read(64 << 10)
+                if not chunk:
+                    break
+                total += len(chunk)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        service.close()
+    assert total > 12 << 20
+    assert created and created[0]._rolled is True  # noqa: SLF001 - proves the standard spool crossed to disk
+    assert peak < total
+
+
+def test_listener_host_validation_uses_the_actual_loopback_address(tmp_path: Path) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    try:
+        service = ViewerService(document, host="127.0.0.2", token=TOKEN)
+    except OSError:
+        document.close()
+        pytest.skip("secondary IPv4 loopback is unavailable")
+    service.start()
+    try:
+        host, port = service.address
+        connection = http.client.HTTPConnection(host, port, timeout=3)
+        connection.request("GET", "/api/v1/health", headers={"X-FSR-Viewer-Token": TOKEN})
+        response = connection.getresponse()
+        assert response.status == 200
+        response.read()
+        connection.close()
+    finally:
+        service.close()
+
+
+def test_ipv6_loopback_listener_and_own_url_are_consistent(tmp_path: Path) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    try:
+        service = ViewerService(document, host="::1", token=TOKEN)
+    except OSError:
+        document.close()
+        pytest.skip("IPv6 loopback is unavailable")
+    service.start()
+    try:
+        host, port = service.address
+        connection = http.client.HTTPConnection(host, port, timeout=3)
+        connection.request(
+            "GET",
+            "/api/v1/health",
+            headers={"Host": f"[{host}]:{port}", "X-FSR-Viewer-Token": TOKEN},
+        )
+        response = connection.getresponse()
+        assert response.status == 200
+        response.read()
+        connection.close()
+        assert service.url.startswith("http://[::1]:")
+    finally:
+        service.close()

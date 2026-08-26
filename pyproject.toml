@@ -1,0 +1,58 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fastsim-fsr-viewer"
+version = "0.1.0a2"
+description = "Simulator-free desktop and browser viewer for FastSim FSR recordings"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+license = "LicenseRef-Pending"
+authors = [{ name = "Hofee", email = "lexhofee@gmail.com" }]
+dependencies = [
+  "fastsim-plugin-replay==0.2.8",
+  "fastsim-recording-format==0.1.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "build>=1.2,<2",
+  "mypy>=1.11",
+  "pytest>=8,<10",
+  "pytest-cov>=5,<8",
+  "ruff>=0.12,<1",
+]
+
+[project.scripts]
+fsr_viewer = "fastsim_fsr_viewer.cli:main"
+fsr-view = "fastsim_fsr_viewer.cli:main"
+fastsim-fsr-view = "fastsim_fsr_viewer.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fastsim_fsr_viewer"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+  "/README.md",
+  "/README.zh-CN.md",
+  "/pyproject.toml",
+  "/src",
+  "/tests",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["B", "E", "F", "I", "SIM", "UP"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["fastsim_fsr_viewer"]
+mypy_path = ["src", "../fastsim-plugins/packages/fastsim-recording-format/src", "../fastsim-plugins/packages/fastsim-plugin-replay/src"]

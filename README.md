@@ -1,0 +1,232 @@
+# FastSim FSR Viewer
+
+[English](README.md) | [简体中文](README.zh-CN.md)
+
+FastSim FSR Viewer is a standalone application for inspecting `.fsr` recordings. It
+validates the recording, opens synchronized camera and state timelines, and exports a
+bounded selection without starting FastSim or a simulator.
+
+The Viewer is deliberately separate from the Record plugin. Record stays on the data
+production path and performs bounded asynchronous writes. The Viewer runs only after a
+recording exists, so installing it introduces no imports, threads, queues, or rendering
+work into a simulation process.
+
+```mermaid
+flowchart LR
+    R[FastSim Record plugin] -->|append-only write| F[(run.fsr)]
+    F --> V[FSR integrity reader]
+    V --> I[Indexed timeline]
+    I --> D[Replay typed decoder]
+    D --> C[CLI]
+    D --> S[Loopback service]
+    S --> W[Independent Web app]
+    D --> E[Bounded exports]
+```
+
+## Installation
+
+Python 3.11 and 3.12 are supported. No FastSim Runtime, UniRoboSim, Isaac Lab,
+MuJoCo, or PyBullet installation is required.
+
+Until the packages are published to an index, install the two SDK-free dependencies
+from the FastSim Plugins checkout and then install this repository:
+
+```bash
+git clone https://github.com/FastSim-Benchmark/FastSim-Plugins.git
+python -m pip install \
+  ./FastSim-Plugins/packages/fastsim-recording-format \
+  ./FastSim-Plugins/packages/fastsim-plugin-replay
+
+git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
+python -m pip install ./FastSim-FSR-Viewer
+```
+
+Viewer `0.1.0a2` pins official Replay `0.2.8`, the release aligned with FastSim Core
+`0.1.0a11`. The Viewer installs only Replay's SDK-free offline dependency surface; it
+does not install FastSim Core or a simulator backend. Replay 0.2.8 keeps the same
+offline-reader implementation and FSR v1 contract as 0.2.7.
+
+For source development:
+
+```bash
+python -m pip install -e '.[dev]'
+python -m pytest -q
+python -m ruff check .
+python -m mypy src/fastsim_fsr_viewer
+```
+
+## Quick start
+
+Open a recording in the Viewer with one command (passing an FSR directly is shorthand
+for `serve`):
+
+```bash
+fsr_viewer /absolute/path/to/run.fsr
+```
+
+The command performs full integrity validation first, starts a token-protected
+loopback service on an available port, and opens the local Web application. To
+validate a recording and print its integrity, completion, stream, gap, and manifest
+summary without opening a browser:
+
+```bash
+fsr_viewer inspect ./records/run.fsr
+fsr_viewer inspect ./records/run.fsr --json
+```
+
+The explicit equivalent is:
+
+```bash
+fsr_viewer serve ./records/run.fsr
+```
+
+To enable Linux double-click opening for the current user, run this once:
+
+```bash
+fsr_viewer desktop install
+```
+
+The command installs an absolute Python launcher, desktop entry, icon, and MIME
+definition below the current user's XDG directories. It refreshes both user databases,
+sets the `.fsr` default through `xdg-mime`, and verifies the result. It does not change
+a system-wide association and does not depend on an activated Conda environment.
+After it reports `Verified`, double-clicking any `.fsr` in the desktop file manager
+launches that exact installed Viewer environment and opens the recording in the Web
+application. `fsr-view` and `fastsim-fsr-view` remain compatible command aliases.
+
+## What the Viewer reads
+
+The UI presents one global record order across independently sampled streams:
+
+- RGB camera frames with the exact referenced calibration digest;
+- dynamic intrinsics and `T_world_from_camera_optical_cv` translation and XYZW
+  quaternion records;
+- numeric observations, including robot joints and object state selected by Record;
+- authored ControlChunks, actual applied frames, control results and admission events;
+- Run lifecycle and plugin events;
+- generation/reset boundaries and explicit gap ranges.
+
+The calibration panel does not assume that the stream's initial calibration remains
+valid. It resolves the RGB record's digest against the matching intrinsics declaration
+in the same generation, reads the declaration's record-level profile, validates the
+profile's digest, dimensions, conventions, and consistency with `K`, and then requires
+both pose records at the RGB record's exact committed tick.
+
+## Exports
+
+Every export has a record and byte cap and publishes its output atomically. Existing
+files are not replaced unless `--force` is explicit.
+
+```bash
+# Portable typed records
+fsr_viewer export run.fsr \
+  --format jsonl --stream control.authored \
+  --generation 1 --start-time 2.0 --end-time 6.0 \
+  --output controls.jsonl
+
+# Long-form numeric CSV
+fsr_viewer export run.fsr \
+  --format csv --stream observations.numeric \
+  --generation 1 --output joints.csv
+
+# One scene-camera frame
+fsr_viewer export run.fsr \
+  --format png --camera overview \
+  --generation 1 --tick 120 --output frame-120.png
+
+# A bounded camera range; MP4 requires ffmpeg on PATH
+fsr_viewer export run.fsr \
+  --format mp4 --camera overview --fps 30 \
+  --generation 1 --start-time 2.0 --end-time 8.0 \
+  --limit 180 --timeout 120 --output clip.mp4
+```
+
+JSON and CSV range downloads are also available from the Web application. Camera
+pixels are never embedded in JSON by default; PNG and MP4 are the explicit media
+export paths. HTTP range exports encode one record at a time into a bounded spool that
+moves to a temporary file after 1 MiB; they do not retain an entire decoded range and
+multiple encoded copies in memory.
+
+## Local service API
+
+The Web frontend and read service are separate layers. All data endpoints require the
+session token in `X-FSR-Viewer-Token`; the token is placed in the URL fragment, which
+is not sent to the server by the browser.
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/v1/health` | Local session health |
+| `GET /api/v1/inspect` | Integrity, manifest, stream and gap summary |
+| `GET /api/v1/streams` | Indexed stream descriptors and counts |
+| `GET /api/v1/timeline` | Stream/kind/generation/tick/time range page |
+| `GET /api/v1/record` | One typed non-media record |
+| `GET /api/v1/series` | Numeric values for a bounded range |
+| `GET /api/v1/cameras` | Camera aliases and stream roles |
+| `GET /api/v1/frame` | One lazily decoded PNG frame |
+| `GET /api/v1/calibration` | Digest-matched K/T/Q and calibration profile |
+| `GET /api/v1/export` | Bounded JSONL or CSV download |
+| `POST /api/v1/shutdown` | Close the file and loopback listener |
+
+The service rejects non-loopback binding, unexpected Host headers, unbounded request
+bodies, cross-origin access, and path-based API routing.
+
+## Integrity, safety, and resource use
+
+Opening a file completes the FSR container's structural and digest validation before
+any record is exposed. The reader enforces file, metadata, payload, index, footer,
+frame, stream, schema, node, and nesting limits supplied by
+`fastsim-recording-format`.
+
+- Input must be a regular file opened with no-follow semantics.
+- Embedded text is displayed as text. It is never imported, evaluated, executed,
+  extracted as a pathname, or fetched as a URI.
+- The frontend contains no CDN scripts, fonts, analytics, or outbound links.
+- Payloads are decoded on demand by the official Replay offline API.
+- Timeline seeks use the validated index and return bounded pages.
+- The browser service binds to loopback and requires a random session token.
+- Closing the service rejects new requests, drains accepted handlers, and only then
+  closes both pinned file handles and the listener.
+- Even with `--force`, an export cannot target the input FSR through the same path, a
+  symlink, or a hard link.
+- MP4 export continuously drains encoder diagnostics and forcibly reaps a timed-out
+  encoder without publishing a partial file.
+
+Initial container validation is intentionally an O(file size) integrity operation.
+It does not load media payloads into memory. The Viewer maintains one format index;
+the official typed Replay reader is instantiated only on the first typed read. A
+future Replay index facade can remove the second validated index without changing the
+Viewer API or FSR format. Replay 0.2.8 has no public constructor that shares an existing
+validated FSR index, so this release deliberately does not reach into Replay internals.
+
+## Current release status
+
+The source implementation and synthetic security/format vertical cover CLI inspect,
+indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera
+calibration, the protected loopback service, the independent frontend, Linux file
+association, and JSONL/CSV/PNG/MP4 export. The packaged JavaScript is also executed in
+real Chrome gates for a normal camera recording and a gap-only recording.
+
+Viewer `0.1.0a2` with Replay `0.2.8` has additionally passed the final real FastSim
+Core a11 / Record 0.3.1 camera recording gate. The 2,162,418,429-byte FSR contains
+17,393 records, 13 streams, and 773 RGB frames at 1280x720. A clean installed Wheel
+fully validated it in a median 2.36 s with median 91,340 KiB maximum RSS across three
+warm-cache CLI runs. The loopback API served health, inspect, streams, a bounded middle
+timeline, and exact middle/last PNG frames; the first typed frame (including Replay's
+second full validation) took 2.476 s, while the subsequent last-frame random seek and
+PNG response took 141 ms. Peak process RSS with both public indexes and a decoded frame
+was 117,792 KiB. Real headless Chrome rendered the final frame and verified the offline
+session. See `evidence/acceptance-report-20260826.md` for the commands and hashes.
+
+The following remain release gates rather than completed claims:
+
+- camera-enabled acceptance for the three backend Replay outputs (the retained older
+  Replay outputs contain no camera streams);
+- a short retained acceptance recording;
+- native macOS and Windows file association packages;
+- drag-and-drop of a file into an already open browser session;
+- synchronized two-FSR comparison.
+- selection of a project license by the repository owner; package metadata remains
+  `LicenseRef-Pending` until that decision is made.
+
+Those gates do not require changes to the FSR format. Two-FSR comparison is reserved
+for a later compatible release.

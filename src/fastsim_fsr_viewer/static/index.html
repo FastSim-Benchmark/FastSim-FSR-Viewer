@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FastSim FSR Viewer</title>
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="mark" aria-hidden="true">F</div>
+      <div>
+        <div class="eyebrow">FASTSIM DATA PLANE</div>
+        <h1>FSR Viewer</h1>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="health" class="health"><i></i>Connecting</span>
+      <button id="exit" class="ghost">Close viewer</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <aside class="sidebar">
+      <section class="file-card">
+        <div class="file-icon">FSR</div>
+        <div class="file-copy">
+          <strong id="file-name">Opening recording…</strong>
+          <span id="file-size">—</span>
+        </div>
+      </section>
+
+      <nav class="nav-tabs" aria-label="Inspector sections">
+        <button class="nav-tab active" data-tab="streams">Streams</button>
+        <button class="nav-tab" data-tab="manifest">Manifest</button>
+        <button class="nav-tab" data-tab="integrity">Integrity</button>
+      </nav>
+
+      <section id="streams-panel" class="tab-panel active">
+        <div class="filter-row">
+          <input id="stream-filter" type="search" placeholder="Filter streams" autocomplete="off">
+          <button id="select-all" class="icon-button" title="Select all streams">All</button>
+        </div>
+        <div id="stream-list" class="stream-list"></div>
+      </section>
+      <section id="manifest-panel" class="tab-panel">
+        <pre id="manifest"></pre>
+      </section>
+      <section id="integrity-panel" class="tab-panel">
+        <div id="integrity"></div>
+      </section>
+    </aside>
+
+    <section class="workspace">
+      <div class="summary-grid">
+        <article class="metric"><span>Integrity</span><strong id="metric-integrity">—</strong></article>
+        <article class="metric"><span>Records</span><strong id="metric-records">—</strong></article>
+        <article class="metric"><span>Streams</span><strong id="metric-streams">—</strong></article>
+        <article class="metric"><span>Gaps</span><strong id="metric-gaps">—</strong></article>
+      </div>
+
+      <div class="upper-grid">
+        <article class="panel camera-panel">
+          <div class="panel-head">
+            <div><span class="eyebrow">SYNCHRONIZED MEDIA</span><h2>Scene camera</h2></div>
+            <select id="camera-select" aria-label="Camera"></select>
+          </div>
+          <div class="camera-stage">
+            <canvas id="camera-canvas" width="1280" height="720"></canvas>
+            <div id="camera-empty" class="empty-state">No camera stream selected</div>
+            <div class="frame-chip"><span id="frame-clock">generation — · tick —</span></div>
+          </div>
+          <div class="camera-controls">
+            <label>Generation <input id="generation" type="number" min="0" value="0"></label>
+            <label>Tick <input id="frame-tick" type="number" min="0" value="0"></label>
+            <button id="load-frame">Load frame</button>
+            <button id="show-calibration" class="ghost">Calibration</button>
+            <button id="save-frame" class="ghost">PNG</button>
+          </div>
+        </article>
+
+        <article class="panel detail-panel">
+          <div class="panel-head">
+            <div><span class="eyebrow">RECORD INSPECTOR</span><h2>Selected value</h2></div>
+            <span id="detail-kind" class="kind-pill">none</span>
+          </div>
+          <pre id="detail">Select a point on the timeline.</pre>
+        </article>
+      </div>
+
+      <article class="panel timeline-panel">
+        <div class="panel-head timeline-head">
+          <div><span class="eyebrow">GLOBAL RECORD ORDER</span><h2>Synchronized timeline</h2></div>
+          <div class="range-controls">
+            <label>Start s <input id="start-time" type="number" min="0" step="0.01" placeholder="0"></label>
+            <label>End s <input id="end-time" type="number" min="0" step="0.01" placeholder="end"></label>
+            <button id="refresh">Apply range</button>
+          </div>
+        </div>
+        <div class="legend">
+          <span class="control">Control</span><span class="observation">Observation</span>
+          <span class="media">Camera</span><span class="event">Events</span>
+          <span class="gap">Gap</span>
+        </div>
+        <canvas id="timeline" height="260" aria-label="Recording timeline"></canvas>
+        <div class="timeline-footer">
+          <span id="timeline-status">No range loaded</span>
+          <div>
+            <button id="export-json" class="ghost">JSONL</button>
+            <button id="export-csv" class="ghost">CSV</button>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
