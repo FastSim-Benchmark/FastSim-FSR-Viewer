@@ -1,100 +1,31 @@
-/* Desktop workbench refinements: headers are DOM, samples remain Canvas only. */
-.timeline-wrap {
-  overflow: auto;
-  background: #090d15;
-}
-.timeline-wrap::before {
-  display: none;
-}
-#timeline {
-  min-width: 1700px;
-  margin: 0;
-}
-.track-headers {
-  position: sticky;
-  left: 0;
-  top: 0;
-  z-index: 4;
-  width: 300px;
-  min-width: 300px;
-  height: 0 !important;
-  pointer-events: none;
-  background: transparent;
-  border-right: 1px solid var(--line);
-  overflow: visible;
-}
+/* Track labels and samples use the same ROW_H geometry. Scroll positions synchronize in app.js. */
 .track-header-row {
   display: grid;
   grid-template-columns: 18px 8px minmax(0, 1fr) 49px 16px 16px;
-  align-items: center;
   gap: 4px;
+  align-items: center;
+  min-width: 0;
   padding: 2px 5px;
-  border-bottom: 1px solid #202a38;
-  pointer-events: auto;
+  border-bottom: 1px solid #343434;
   overflow: hidden;
 }
+
 .track-header-row button {
-  padding: 0;
   width: 16px;
   height: 16px;
+  padding: 0;
   border: 0;
-  border-radius: 3px;
+  border-radius: 2px;
   color: #9eabc0;
   background: transparent;
   font-size: 10px;
   line-height: 16px;
 }
-.track-header-row button:hover {
-  color: var(--text);
-  background: #ffffff12;
-}
-.track-header-row i {
-  width: 7px;
-  height: 21px;
-  border-radius: 2px;
-  background: var(--track-color);
-}
-.track-copy {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  cursor: default;
-}
-.track-copy strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #d7e1f0;
-  font-size: 10px;
-  font-weight: 700;
-}
-.track-copy span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: #77859a;
-  font:
-    8px ui-monospace,
-    monospace;
-}
-.track-header-row output {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  color: #b9c7dc;
-  font:
-    9px ui-monospace,
-    monospace;
-  text-align: right;
-}
-.timeline-dock {
-  resize: vertical;
-  min-height: 250px;
-  max-height: 60vh;
-}
-.workspace-grid {
-  min-height: 360px;
-}
-.workbench {
-  overflow: hidden;
-}
+
+.track-header-row button:hover { color: var(--text); background: #ffffff12; }
+.track-header-row i { width: 7px; height: 21px; border-radius: 1px; background: var(--track-color); }
+.track-copy { display: flex; min-width: 0; flex-direction: column; gap: 1px; cursor: default; }
+.track-copy strong, .track-copy span, .track-header-row output { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.track-copy strong { color: #d7e1f0; font-size: 10px; font-weight: 700; }
+.track-copy span { color: #77859a; font: 8px ui-monospace, SFMono-Regular, Consolas, monospace; }
+.track-header-row output { color: #b9c7dc; font: 9px ui-monospace, SFMono-Regular, Consolas, monospace; text-align: right; }

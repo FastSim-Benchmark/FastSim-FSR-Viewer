@@ -11,8 +11,9 @@ const COLORS = [
   "#34d399",
 ];
 const ROW_H = 38,
-  HEADER_W = 300,
-  MAX_ROWS = 24;
+  PLOT_PAD = 12,
+  MAX_ROWS = 24,
+  LAYOUT_STORAGE_KEY = "fastsim-fsr-viewer.layout.v1";
 const state = {
   streams: [],
   cameras: [],
@@ -30,7 +31,13 @@ const state = {
   zoom: 1,
   visibleCameras: new Set(),
   cache: new Map(),
-  abort: null,
+  frameScheduler: {
+    running: false,
+    pending: null,
+    activeSignature: null,
+    renderedSignature: null,
+    promise: Promise.resolve(),
+  },
   curveAbort: null,
   curveData: [],
   selectedEntity: null,
@@ -289,13 +296,13 @@ function axis() {
 }
 function xFor(value, width, a) {
   return (
-    HEADER_W + ((value - a.start) / (a.end - a.start)) * (width - HEADER_W - 16)
+    PLOT_PAD + ((value - a.start) / (a.end - a.start)) * (width - PLOT_PAD * 2)
   );
 }
 function valueFor(x, width, a) {
   return (
     a.start +
-    Math.max(0, Math.min(1, (x - HEADER_W) / (width - HEADER_W - 16))) *
+    Math.max(0, Math.min(1, (x - PLOT_PAD) / (width - PLOT_PAD * 2))) *
       (a.end - a.start)
   );
 }
@@ -306,11 +313,11 @@ function itemValue(item) {
 }
 function drawTimeline() {
   const canvas = $("timeline"),
-    wrap = $("timeline-wrap"),
+    scroll = $("timeline-scroll"),
     rows = visibleRows(),
     a = axis(),
-    width = Math.max(wrap.clientWidth, 1700),
-    height = Math.max(210, rows.length * ROW_H + 18),
+    width = Math.max(scroll.clientWidth, 1100),
+    height = Math.max(210, rows.length * ROW_H),
     ratio = devicePixelRatio || 1;
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
@@ -319,24 +326,17 @@ function drawTimeline() {
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#0e141f";
-  ctx.fillRect(0, 0, HEADER_W, height);
-  ctx.strokeStyle = "#273041";
-  ctx.beginPath();
-  ctx.moveTo(HEADER_W, 0);
-  ctx.lineTo(HEADER_W, height);
-  ctx.stroke();
   rows.forEach((row, index) => {
-    const y = index * ROW_H + 20;
-    ctx.strokeStyle = "#202a38";
+    const y = index * ROW_H + ROW_H / 2;
+    ctx.strokeStyle = "#343434";
     ctx.beginPath();
-    ctx.moveTo(HEADER_W, y + ROW_H / 2);
-    ctx.lineTo(width, y + ROW_H / 2);
+    ctx.moveTo(0, (index + 1) * ROW_H - 0.5);
+    ctx.lineTo(width, (index + 1) * ROW_H - 0.5);
     ctx.stroke();
     state.timeline.forEach((item) => {
       if (item.stream_id !== row.stream.stream_id) return;
       const x = xFor(itemValue(item), width, a);
-      if (x < HEADER_W || x > width) return;
+      if (x < 0 || x > width) return;
       ctx.fillStyle = row.color;
       ctx.beginPath();
       ctx.arc(x, y, row.type === "image" ? 3.5 : 2.1, 0, Math.PI * 2);
@@ -370,7 +370,7 @@ function renderTrackHeaders() {
   const root = $("track-headers"),
     rows = visibleRows();
   root.replaceChildren();
-  root.style.height = `${Math.max(210, rows.length * ROW_H + 18)}px`;
+  root.style.height = `${Math.max(210, rows.length * ROW_H)}px`;
   rows.forEach((row, index) => {
     const line = document.createElement("div");
     line.className = "track-header-row";
@@ -539,7 +539,7 @@ function pointerDown(event) {
   const canvas = $("timeline"),
     rect = canvas.getBoundingClientRect(),
     a = axis(),
-    x = event.clientX - rect.left + $("timeline-wrap").scrollLeft,
+    x = event.clientX - rect.left + $("timeline-scroll").scrollLeft,
     value = valueFor(x, canvas.clientWidth, a);
   const handles = state.range
     ? [
@@ -567,7 +567,7 @@ function pointerMove(event) {
     a = axis(),
     value = snap(
       valueFor(
-        event.clientX - rect.left + $("timeline-wrap").scrollLeft,
+        event.clientX - rect.left + $("timeline-scroll").scrollLeft,
         canvas.clientWidth,
         a,
       ),
@@ -595,67 +595,121 @@ function pointerUp() {
     : "In — · Out —";
   drawTimeline();
 }
-async function requestFrames() {
-  if (state.abort) state.abort.abort();
-  state.abort = new AbortController();
-  const signal = state.abort.signal,
-    item = nearestItem(),
-    root = $("camera-grid");
-  root.replaceChildren();
-  const cameras = [...state.visibleCameras].slice(0, 9);
-  await Promise.all(
-    cameras.map(async (camera) => {
-      const cameraInfo = state.cameras.find((value) => value.camera === camera),
-        clock = cameraFrameClock(cameraInfo, item);
-      const generation = clock?.generation,
-        tick = clock?.tick;
-      if (generation === undefined || tick === undefined) {
-        root.append(
-          Object.assign(document.createElement("div"), {
-            className: "empty",
-            textContent: `${camera} · no indexed frame`,
-          }),
-        );
-        return;
-      }
-      const tile = document.createElement("div"),
-        canvas = document.createElement("canvas"),
-        tag = document.createElement("span");
-      tile.className = "camera-tile";
-      tag.textContent = `${camera} · g${generation} t${tick}`;
-      tile.append(canvas, tag);
-      root.append(tile);
-      try {
-        const key = `${camera}/${generation}/${tick}`;
-        let blob = state.cache.get(key);
-        if (!blob) {
-          const query = new URLSearchParams({
-            camera,
-            generation: String(generation),
-            tick: String(tick),
-            mode: "at_or_before",
-          });
-          blob = await api(`/api/v1/frame?${query}`, { signal }).then(
-            (response) => response.blob(),
-          );
-          state.cache.set(key, blob);
-          if (state.cache.size > 20)
-            state.cache.delete(state.cache.keys().next().value);
-        }
-        const image = await createImageBitmap(blob);
-        canvas.width = image.width;
-        canvas.height = image.height;
-        canvas.getContext("2d").drawImage(image, 0, 0);
-        image.close();
-        tile.dataset.loaded = "true";
-      } catch (error) {
-        if (error.name !== "AbortError") {
-          tile.dataset.error = "true";
-          tag.textContent = `${camera} · ${error.message || "frame unavailable"}`;
-        }
-      }
-    }),
-  );
+function frameWork() {
+  const item = nearestItem();
+  const cameras = [...state.visibleCameras].slice(0, 9).map((camera) => {
+    const clock = cameraFrameClock(
+      state.cameras.find((value) => value.camera === camera),
+      item,
+    );
+    return { camera, generation: clock?.generation, tick: clock?.tick };
+  });
+  return {
+    cameras,
+    signature: cameras
+      .map(({ camera, generation, tick }) => `${camera}/${generation ?? "-"}/${tick ?? "-"}`)
+      .join("|"),
+  };
+}
+
+function requestFrames() {
+  const scheduler = state.frameScheduler,
+    work = frameWork();
+  // The pending slot is a value, not a queue. In particular A → B → A must
+  // discard B while A is in flight rather than rendering an obsolete B next.
+  if (work.signature === scheduler.activeSignature) {
+    scheduler.pending = null;
+    return scheduler.promise;
+  }
+  if (!scheduler.activeSignature && work.signature === scheduler.renderedSignature) {
+    scheduler.pending = null;
+    return scheduler.promise;
+  }
+  if (work.signature === scheduler.pending?.signature) return scheduler.promise;
+  scheduler.pending = work;
+  if (!scheduler.running) scheduler.promise = drainFrameRequests();
+  return scheduler.promise;
+}
+
+async function drainFrameRequests() {
+  const scheduler = state.frameScheduler;
+  scheduler.running = true;
+  try {
+    while (scheduler.pending) {
+      const work = scheduler.pending;
+      scheduler.pending = null;
+      scheduler.activeSignature = work.signature;
+      const rendered = await renderFrameWork(work);
+      if (rendered) scheduler.renderedSignature = work.signature;
+      scheduler.activeSignature = null;
+    }
+  } finally {
+    scheduler.running = false;
+    scheduler.activeSignature = null;
+  }
+}
+
+async function renderFrameWork(work) {
+  const fragment = document.createDocumentFragment();
+  const results = await Promise.all(work.cameras.map(createFrameTile));
+  results.forEach(({ tile }) => fragment.append(tile));
+  const rendered = results.every(({ rendered: success }) => success);
+  if (!results.length)
+    fragment.append(
+      Object.assign(document.createElement("div"), {
+        className: "empty",
+        textContent: "No RGB cameras selected.",
+      }),
+    );
+  const root = $("camera-grid");
+  // This is intentionally the only replacement: old successful frames remain visible
+  // while the single in-flight frame work is running. A failed refresh also leaves
+  // that known-good frame in place instead of replacing it with a blank/error tile.
+  if (rendered || !root.querySelector('[data-loaded="true"]')) root.replaceChildren(fragment);
+  return rendered;
+}
+
+async function createFrameTile({ camera, generation, tick }) {
+  if (generation === undefined || tick === undefined)
+    return {
+      rendered: true,
+      tile: Object.assign(document.createElement("div"), {
+        className: "empty",
+        textContent: `${camera} · no indexed frame`,
+      }),
+    };
+  const tile = document.createElement("div"),
+    canvas = document.createElement("canvas"),
+    tag = document.createElement("span");
+  tile.className = "camera-tile";
+  tag.textContent = `${camera} · g${generation} t${tick}`;
+  tile.append(canvas, tag);
+  try {
+    const key = `${camera}/${generation}/${tick}`;
+    let blob = state.cache.get(key);
+    if (!blob) {
+      const query = new URLSearchParams({
+        camera,
+        generation: String(generation),
+        tick: String(tick),
+        mode: "at_or_before",
+      });
+      blob = await api(`/api/v1/frame?${query}`).then((response) => response.blob());
+      state.cache.set(key, blob);
+      if (state.cache.size > 20) state.cache.delete(state.cache.keys().next().value);
+    }
+    const image = await createImageBitmap(blob);
+    canvas.width = image.width;
+    canvas.height = image.height;
+    canvas.getContext("2d").drawImage(image, 0, 0);
+    image.close();
+    tile.dataset.loaded = "true";
+    return { tile, rendered: true };
+  } catch (error) {
+    tile.dataset.error = "true";
+    tag.textContent = `${camera} · ${error.message || "frame unavailable"}`;
+    return { tile, rendered: false };
+  }
 }
 function renderCurvePicker() {
   const picker = $("curve-picker"),
@@ -731,7 +785,7 @@ function drawCurves() {
   canvas.style.height = `${height}px`;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#0a101a";
+  ctx.fillStyle = "#181818";
   ctx.fillRect(0, 0, width, height);
   const data = state.curveData
     .flatMap((series, index) =>
@@ -774,7 +828,7 @@ function drawCurves() {
     maxY = Math.max(...all.map((point) => point.y)),
     spanX = Math.max(0.000001, maxX - minX),
     spanY = Math.max(0.000001, maxY - minY);
-  ctx.strokeStyle = "#263244";
+  ctx.strokeStyle = "#343434";
   ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
   data.forEach(({ series, index, points }) => {
     ctx.strokeStyle = COLORS[index % COLORS.length];
@@ -994,6 +1048,133 @@ function toast(text) {
 function showError(error) {
   toast(error.message || String(error));
 }
+
+function numberFromStyle(name, fallback) {
+  const value = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue(name));
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function loadLayout() {
+  try {
+    return JSON.parse(localStorage.getItem(LAYOUT_STORAGE_KEY) || "{}") || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveLayout(layout) {
+  localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layout));
+}
+
+function installSplitter({ id, variable, fallback, bounds, fromPointer, keyDelta }) {
+  const separator = $(id);
+  let layout = loadLayout();
+  const clamp = (value) => {
+    const [minimum, maximum] = bounds();
+    return Math.round(Math.max(minimum, Math.min(maximum, value)));
+  };
+  const apply = (value, persist = true) => {
+    const next = clamp(value);
+    document.documentElement.style.setProperty(variable, `${next}px`);
+    separator.setAttribute("aria-valuenow", String(next));
+    separator.setAttribute("aria-valuemin", String(bounds()[0]));
+    separator.setAttribute("aria-valuemax", String(bounds()[1]));
+    if (persist) {
+      layout = { ...loadLayout(), [id]: next };
+      saveLayout(layout);
+    }
+    return next;
+  };
+  apply(Number(layout[id]) || fallback, false);
+  separator.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    separator.classList.add("dragging");
+    try {
+      separator.setPointerCapture(event.pointerId);
+    } catch (_) {
+      // Synthetic PointerEvents do not have an active browser pointer. Real pointer
+      // input captures normally; the listeners below still make this testable.
+    }
+    const move = (pointer) => apply(fromPointer(pointer), false);
+    const finish = (pointer) => {
+      move(pointer);
+      apply(numberFromStyle(variable, fallback));
+      separator.classList.remove("dragging");
+      separator.removeEventListener("pointermove", move);
+      separator.removeEventListener("pointerup", finish);
+      separator.removeEventListener("pointercancel", finish);
+    };
+    separator.addEventListener("pointermove", move);
+    separator.addEventListener("pointerup", finish);
+    separator.addEventListener("pointercancel", finish);
+  });
+  separator.addEventListener("dblclick", () => apply(fallback));
+  separator.addEventListener("keydown", (event) => {
+    const [minimum, maximum] = bounds();
+    let next = numberFromStyle(variable, fallback);
+    if (event.key === "Home") next = minimum;
+    else if (event.key === "End") next = maximum;
+    else {
+      const delta = keyDelta(event.key, event.shiftKey ? 32 : 8);
+      if (!delta) return;
+      next += delta;
+    }
+    event.preventDefault();
+    apply(next);
+  });
+  return () => apply(numberFromStyle(variable, fallback), false);
+}
+
+function installSplitters() {
+  const refreshers = [
+    installSplitter({
+      id: "rail-splitter",
+      variable: "--rail-width",
+      fallback: 270,
+      bounds: () => [220, Math.max(220, Math.min(440, $("app-shell").clientWidth - 520))],
+      fromPointer: (event) => event.clientX - $("app-shell").getBoundingClientRect().left,
+      keyDelta: (key, step) => (key === "ArrowRight" ? step : key === "ArrowLeft" ? -step : 0),
+    }),
+    installSplitter({
+      id: "inspector-splitter",
+      variable: "--inspector-width",
+      fallback: 360,
+      bounds: () => [280, Math.max(280, $("workspace-grid").clientWidth - 420)],
+      fromPointer: (event) => $("workspace-grid").getBoundingClientRect().right - event.clientX,
+      keyDelta: (key, step) => (key === "ArrowLeft" ? step : key === "ArrowRight" ? -step : 0),
+    }),
+    installSplitter({
+      id: "camera-splitter",
+      variable: "--camera-height",
+      fallback: 320,
+      bounds: () => [250, Math.max(250, $("viewport-stack").clientHeight - 166)],
+      fromPointer: (event) => event.clientY - $("viewport-stack").getBoundingClientRect().top,
+      keyDelta: (key, step) => (key === "ArrowDown" ? step : key === "ArrowUp" ? -step : 0),
+    }),
+    installSplitter({
+      id: "timeline-splitter",
+      variable: "--timeline-height",
+      fallback: 315,
+      bounds: () => [220, Math.max(220, window.innerHeight - 426)],
+      fromPointer: (event) => window.innerHeight - event.clientY,
+      keyDelta: (key, step) => (key === "ArrowUp" ? step : key === "ArrowDown" ? -step : 0),
+    }),
+  ];
+  return () => refreshers.forEach((refresh) => refresh());
+}
+
+function installTimelineScrollSync() {
+  const headers = $("track-header-scroll"),
+    timeline = $("timeline-scroll");
+  const mirror = (source, target) => {
+    if (target.scrollTop !== source.scrollTop) target.scrollTop = source.scrollTop;
+  };
+  headers.addEventListener("scroll", () => mirror(headers, timeline), { passive: true });
+  timeline.addEventListener("scroll", () => mirror(timeline, headers), { passive: true });
+}
+
+const refreshLayoutBounds = installSplitters();
+installTimelineScrollSync();
 $("stream-filter").oninput = renderStreams;
 $("select-all").onclick = () => {
   const all = state.selected.size !== state.streams.length;
@@ -1081,6 +1262,7 @@ $("exit").onclick = async () => {
   }
 };
 window.onresize = () => {
+  refreshLayoutBounds();
   drawTimeline();
   renderTrackHeaders();
   drawCurves();

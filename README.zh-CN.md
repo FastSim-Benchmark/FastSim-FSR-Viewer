@@ -39,8 +39,8 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a3` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
-`0.1.0a11` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
+Viewer `0.1.0a4` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
+`0.1.0a12` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
 或任何仿真后端。Replay 0.2.10 支持精确 pin 的 FSR 0.2.0 离线读取合同。
 
 源码开发环境：

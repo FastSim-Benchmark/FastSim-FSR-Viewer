@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import json
+import os
 import shutil
+import socket
 import subprocess
 from pathlib import Path
 
@@ -13,6 +16,14 @@ from ._fixture import write_fixture, write_gap_only_fixture
 
 TOKEN = "b" * 43
 CHROME = shutil.which("google-chrome") or shutil.which("chromium")
+NODE = shutil.which("node")
+REAL_DROID_FSR = Path(
+    os.environ.get(
+        "FASTSIM_REAL_DROID_FSR",
+        "/home/ubuntu/workspace/jdy/platform/integration/20260825-fastsim-official-record-replay/evidence/"
+        "final-a11-statefix-record031-isaac-source-r2/droid-isaac-source.fsr",
+    )
+)
 
 
 @pytest.mark.skipif(CHROME is None, reason="Chrome or Chromium is not installed")
@@ -59,3 +70,37 @@ def test_real_browser_executes_the_packaged_ui_and_renders_a_screenshot(
     assert "Open failed" not in result.stdout
     assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert screenshot.stat().st_size > 10_000
+
+
+@pytest.mark.skipif(
+    CHROME is None or NODE is None or not REAL_DROID_FSR.is_file(),
+    reason="Chrome, Node, and the named real DROID FSR are required",
+)
+def test_real_droid_browser_cdp_keeps_frames_and_timeline_rows_synchronized(tmp_path: Path) -> None:
+    """Regression for playback coalescing, layout persistence, and timeline scroll alignment."""
+    service = ViewerService(FSRDocument.open(REAL_DROID_FSR), token=TOKEN)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    service.start()
+    try:
+        result = subprocess.run(
+            [
+                str(NODE),
+                str(Path(__file__).with_name("browser_cdp_regression.mjs")),
+                service.url,
+                str(CHROME),
+                str(port),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=75,
+        )
+    finally:
+        service.close()
+    assert result.returncode == 0, result.stderr[-4_000:]
+    report = json.loads(result.stdout)
+    assert report["initialLoaded"] >= 1
+    assert report["aborts"] == 0
+    assert report["maxInflight"] == 1

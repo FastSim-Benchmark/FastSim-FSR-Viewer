@@ -23,8 +23,8 @@
         ><button id="exit" class="ghost">Close</button>
       </div>
     </header>
-    <main class="app-shell">
-      <aside class="left-rail">
+    <main id="app-shell" class="app-shell">
+      <aside id="left-rail" class="left-rail">
         <section class="file-card">
           <div class="file-icon">FSR</div>
           <div class="file-copy">
@@ -47,7 +47,19 @@
           <pre id="manifest"></pre>
         </details>
       </aside>
-      <section class="workbench">
+      <button
+        id="rail-splitter"
+        class="splitter splitter-vertical"
+        type="button"
+        role="separator"
+        aria-label="Resize stream rail"
+        aria-orientation="vertical"
+        aria-controls="left-rail workbench"
+        aria-valuemin="220"
+        aria-valuemax="440"
+        aria-valuenow="270"
+      ></button>
+      <section id="workbench" class="workbench">
         <details class="session-info">
           <summary>
             Session info · <span id="metric-integrity">—</span> ·
@@ -67,28 +79,74 @@
             </article>
           </div>
         </details>
-        <div class="workspace-grid">
-          <article class="panel camera-panel">
-            <div class="panel-head">
-              <div>
-                <span class="eyebrow">SYNCHRONIZED VIEWPORTS</span>
-                <h2>Camera workspace</h2>
+        <div id="workspace-grid" class="workspace-grid">
+          <div id="viewport-stack" class="viewport-stack">
+            <article class="panel camera-panel">
+              <div class="panel-head">
+                <div>
+                  <span class="eyebrow">SYNCHRONIZED VIEWPORTS</span>
+                  <h2>Camera workspace</h2>
+                </div>
+                <div class="camera-actions">
+                  <button id="camera-all" class="tiny">All</button
+                  ><button id="camera-single" class="tiny ghost">Single</button
+                  ><select
+                    id="camera-picker"
+                    multiple
+                    aria-label="Visible cameras"
+                  ></select>
+                </div>
               </div>
-              <div class="camera-actions">
-                <button id="camera-all" class="tiny">All</button
-                ><button id="camera-single" class="tiny ghost">Single</button
-                ><select
-                  id="camera-picker"
-                  multiple
-                  aria-label="Visible cameras"
-                ></select>
+              <div id="camera-grid" class="camera-grid">
+                <div class="empty">No RGB cameras in this FSR.</div>
               </div>
-            </div>
-            <div id="camera-grid" class="camera-grid">
-              <div class="empty">No RGB cameras in this FSR.</div>
-            </div>
-          </article>
-          <aside class="panel scene-panel">
+            </article>
+            <button
+              id="camera-splitter"
+              class="splitter splitter-horizontal"
+              type="button"
+              role="separator"
+              aria-label="Resize camera workspace"
+              aria-orientation="horizontal"
+              aria-controls="camera-grid curve-canvas"
+              aria-valuemin="250"
+              aria-valuenow="320"
+            ></button>
+            <article class="panel curve-panel">
+              <div class="panel-head">
+                <div>
+                  <span class="eyebrow">NUMERIC TELEMETRY</span>
+                  <h2>Linked curves</h2>
+                </div>
+                <div class="curve-actions">
+                  <select
+                    id="curve-picker"
+                    multiple
+                    aria-label="Visible numeric channels"
+                  ></select
+                  ><button id="curve-fit" class="tiny">Fit</button>
+                </div>
+              </div>
+              <canvas
+                id="curve-canvas"
+                height="180"
+                aria-label="Numeric curves"
+              ></canvas>
+              <div id="curve-legend" class="legend"></div>
+            </article>
+          </div>
+          <button
+            id="inspector-splitter"
+            class="splitter splitter-vertical"
+            type="button"
+            role="separator"
+            aria-label="Resize scene inspector"
+            aria-orientation="vertical"
+            aria-controls="camera-grid scene-panel"
+            aria-valuemin="280"
+            aria-valuenow="360"
+          ></button>
+          <aside id="scene-panel" class="panel scene-panel">
             <div class="panel-head">
               <div>
                 <span class="eyebrow">SCENE INSPECTOR</span>
@@ -102,31 +160,20 @@
             <pre id="entity-state">Select an entity.</pre>
           </aside>
         </div>
-        <article class="panel curve-panel">
-          <div class="panel-head">
-            <div>
-              <span class="eyebrow">NUMERIC TELEMETRY</span>
-              <h2>Linked curves</h2>
-            </div>
-            <div class="curve-actions">
-              <select
-                id="curve-picker"
-                multiple
-                aria-label="Visible numeric channels"
-              ></select
-              ><button id="curve-fit" class="tiny">Fit</button>
-            </div>
-          </div>
-          <canvas
-            id="curve-canvas"
-            height="180"
-            aria-label="Numeric curves"
-          ></canvas>
-          <div id="curve-legend" class="legend"></div>
-        </article>
       </section>
     </main>
-    <section class="timeline-dock">
+    <button
+      id="timeline-splitter"
+      class="splitter splitter-horizontal timeline-splitter"
+      type="button"
+      role="separator"
+      aria-label="Resize timeline"
+      aria-orientation="horizontal"
+      aria-controls="workbench timeline-dock"
+      aria-valuemin="220"
+      aria-valuenow="315"
+    ></button>
+    <section id="timeline-dock" class="timeline-dock">
       <div class="transport">
         <button id="jump-in" class="icon" title="Jump to In">|◀</button
         ><button id="prev-frame" class="icon" title="Previous frame">◀</button
@@ -160,15 +207,18 @@
       </div>
       <div id="timeline-wrap" class="timeline-wrap">
         <div
-          id="track-headers"
-          class="track-headers"
+          id="track-header-scroll"
+          class="track-header-scroll"
           aria-label="Timeline track headers"
-        ></div>
-        <canvas
-          id="timeline"
-          height="210"
-          aria-label="Editable recording timeline"
-        ></canvas>
+          tabindex="0"
+        ><div id="track-headers" class="track-headers"></div></div>
+        <div id="timeline-scroll" class="timeline-scroll" tabindex="0">
+          <canvas
+            id="timeline"
+            height="210"
+            aria-label="Editable recording timeline"
+          ></canvas>
+        </div>
       </div>
       <div class="timeline-footer">
         <span id="in-out-readout">In — · Out —</span

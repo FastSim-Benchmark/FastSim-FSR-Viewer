@@ -41,8 +41,8 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a3` pins official Replay `0.2.10`, the release aligned with FastSim Core
-`0.1.0a11`. The Viewer installs only Replay's SDK-free offline dependency surface; it
+Viewer `0.1.0a4` pins official Replay `0.2.10`, the release aligned with FastSim Core
+`0.1.0a12`. The Viewer installs only Replay's SDK-free offline dependency surface; it
 does not install FastSim Core or a simulator backend. Replay 0.2.10 supports the
 pinned FSR 0.2.0 offline-reader contract.
 

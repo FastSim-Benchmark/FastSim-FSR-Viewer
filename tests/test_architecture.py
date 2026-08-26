@@ -42,3 +42,22 @@ def test_public_console_script_and_compatibility_aliases_share_one_entrypoint() 
         "fsr-view": "fastsim_fsr_viewer.cli:main",
         "fsr_viewer": "fastsim_fsr_viewer.cli:main",
     }
+
+
+def test_workbench_splitters_have_live_aria_targets_and_persistent_layout_contract() -> None:
+    root = Path(__file__).parents[1]
+    page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
+    app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
+    for splitter, target in {
+        "rail-splitter": "left-rail workbench",
+        "inspector-splitter": "camera-grid scene-panel",
+        "camera-splitter": "camera-grid curve-canvas",
+        "timeline-splitter": "workbench timeline-dock",
+    }.items():
+        assert f'id="{splitter}"' in page
+        assert f'aria-controls="{target}"' in page
+        for target_id in target.split():
+            assert f'id="{target_id}"' in page
+    assert "fastsim-fsr-viewer.layout.v1" in app
+    assert "installTimelineScrollSync" in app
+    assert "A → B → A" in app
