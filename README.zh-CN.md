@@ -151,7 +151,12 @@ Web 前端和读取服务是两个独立层。所有数据接口都要求在 `X-
 | `GET /api/v1/cameras` | 相机别名与流角色 |
 | `GET /api/v1/frame` | 按需解码一帧 PNG |
 | `GET /api/v1/calibration` | digest 匹配的 K/T/Q 和标定 profile |
-| `GET /api/v1/export` | 下载有界 JSONL 或 CSV |
+| `GET /api/v1/workspace`、`/entity-state`、`/current-values` | 基于 Manifest 的层级、有界实体状态和光标值 |
+| `GET /api/v1/joint-comparison` | 已声明轴的 applied target、实测位置和有界 LOD error |
+| `GET /api/v1/export` | 兼容的有界 JSONL/CSV 与同步 MP4 下载 |
+| `POST /api/v1/export-jobs` | 创建有界 FSR 子集、多流 JSONL/CSV Bundle 或 MP4 作业 |
+| `GET /api/v1/export-jobs/{id}`、`{id}/download` | 查询进度或只下载原子完成的产物 |
+| `POST /api/v1/export-jobs/{id}/cancel` | 请求取消；半成品不可下载 |
 | `POST /api/v1/shutdown` | 关闭文件和回环监听端口 |
 
 服务拒绝非回环地址、异常 Host、无界请求体、跨域访问和通过 API 路径访问任意文件。
@@ -185,14 +190,20 @@ payload 全部载入内存。Viewer 常驻一个格式索引，官方 Replay 类
 JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分别针对普通相机录制
 和仅含 Gap 的录制执行纵切测试。
 
-Viewer `0.1.0a3` 与 Replay `0.2.10` 已额外通过最终真实 FastSim Core a11 / Record 0.3.1
-相机录制门禁。该 FSR 为 2,162,418,429 字节，包含 17,393 条记录、13 条流和 773 帧
-1280x720 RGB。干净安装的 Wheel 在三次热缓存 CLI 测量中的完整校验耗时中位数为 2.36 秒，
-最大 RSS 中位数为 91,340 KiB。本机 API 已实际返回 health、inspect、streams、中段有界
-timeline 以及精确的中段/末帧 PNG；首次类型化画面请求包含 Replay 第二次完整校验，耗时
-2.476 秒，后续末帧随机跳转及 PNG 响应耗时 141 ms。两份公共索引和一帧解码同时存在时，
-进程峰值 RSS 为 117,792 KiB。真实无头 Chrome 已显示最终画面并确认离线会话。完整命令与
-摘要见 `evidence/acceptance-report-20260826.md`。
+两份真实 FSR 证据必须区分。当前 FastSim Core a12 / Record 0.3.3 / Format 0.2.0 门禁使用
+2,162,741,136 字节、SHA-256 `9957c862…` 的 FSR：18,932 条 data record、18,959 帧、13 条流、
+773 帧 1280x720 RGB、25.75 秒仿真跨度。干净安装的 Wheel 已对该文件执行 CLI inspect，以及
+已声明 joint-position/joint-velocity comparison gate。
+
+另一份 2,162,418,429 字节、17,393 条记录的 a11 / Record 0.3.1 FSR 只作为 Workbench 浏览器
+交互证据：相机、时间轴和导出作业截图均来自它；其旧性能数字不能归因于 a12。另一组小型
+synthetic FSR fixture 用于 hostile input、Gap、多机器人/非 Panda 轴名和可预测取消清理，不能
+当作性能证据。
+
+Workbench 是本地桌面式工作区：基于 Manifest 的层级和任意实体已声明轴、
+target/measured/error 关节曲线、多相机选择、In/Out 时间轴区间与循环播放，以及后台 FSR 子集、
+Bundle、MP4 导出。作业有界、私有 `.part` 文件只在成功后原子发布、会过期，取消后拒绝下载。
+尚未支持两份录制对比、浏览器拖放或可恢复/持久化作业。
 
 以下项目仍是发布门禁，不能视为已完成：
 

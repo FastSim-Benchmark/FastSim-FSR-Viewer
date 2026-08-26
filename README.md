@@ -164,7 +164,12 @@ is not sent to the server by the browser.
 | `GET /api/v1/cameras` | Camera aliases and stream roles |
 | `GET /api/v1/frame` | One lazily decoded PNG frame |
 | `GET /api/v1/calibration` | Digest-matched K/T/Q and calibration profile |
-| `GET /api/v1/export` | Bounded JSONL or CSV download |
+| `GET /api/v1/workspace`, `/entity-state`, `/current-values` | Manifest-backed hierarchy, bounded entity state and cursor values |
+| `GET /api/v1/joint-comparison` | Declared-axis applied target, measured position and error with bounded LOD |
+| `GET /api/v1/export` | Legacy bounded JSONL/CSV and synchronous MP4 download |
+| `POST /api/v1/export-jobs` | Create bounded FSR subset, multi-stream JSONL/CSV Bundle, or MP4 job |
+| `GET /api/v1/export-jobs/{id}` / `{id}/download` | Poll job state/progress or download only an atomically completed artifact |
+| `POST /api/v1/export-jobs/{id}/cancel` | Request cancellation; partial artifact is not downloadable |
 | `POST /api/v1/shutdown` | Close the file and loopback listener |
 
 The service rejects non-loopback binding, unexpected Host headers, unbounded request
@@ -206,16 +211,25 @@ calibration, the protected loopback service, the independent frontend, Linux fil
 association, and JSONL/CSV/PNG/MP4 export. The packaged JavaScript is also executed in
 real Chrome gates for a normal camera recording and a gap-only recording.
 
-Viewer `0.1.0a3` with Replay `0.2.10` has additionally passed the final real FastSim
-Core a11 / Record 0.3.1 camera recording gate. The 2,162,418,429-byte FSR contains
-17,393 records, 13 streams, and 773 RGB frames at 1280x720. A clean installed Wheel
-fully validated it in a median 2.36 s with median 91,340 KiB maximum RSS across three
-warm-cache CLI runs. The loopback API served health, inspect, streams, a bounded middle
-timeline, and exact middle/last PNG frames; the first typed frame (including Replay's
-second full validation) took 2.476 s, while the subsequent last-frame random seek and
-PNG response took 141 ms. Peak process RSS with both public indexes and a decoded frame
-was 117,792 KiB. Real headless Chrome rendered the final frame and verified the offline
-session. See `evidence/acceptance-report-20260826.md` for the commands and hashes.
+Two real FSR evidences are deliberately distinct. The current FastSim Core a12 / Record
+0.3.3 / Format 0.2.0 gate is a 2,162,741,136-byte FSR (SHA-256 `9957c862…`) with
+18,932 data records, 18,959 frames, 13 streams, 773 RGB frames at 1280x720, and a
+25.75 s simulation span. A clean installed Wheel ran CLI inspect plus declared
+joint-position/joint-velocity comparison gates against this file.
+
+The separate 2,162,418,429-byte, 17,393-record a11 / Record 0.3.1 FSR remains the
+Workbench browser-interaction evidence only: it supplied the rendered camera, timeline
+and export-job screenshots. Its old performance figures must not be attributed to a12.
+Separate small synthetic FSR
+fixtures exercise hostile inputs, gap behavior, multi-robot/non-Panda axis naming,
+and deterministic cancelled export cleanup; they are not performance evidence.
+
+The Workbench is a local desktop-style view: manifest-backed hierarchy and arbitrary
+declared entity axes, target/measured/error joint curves, multi-camera selection,
+In/Out timeline selection with loop playback, and background FSR subset, Bundle and
+MP4 exports. Jobs are bounded, write private `.part` files, atomically publish only
+on success, expire, and reject downloads after cancellation. The Viewer does not yet
+provide two-recording comparison, browser drag/drop, or resumable/persistent jobs.
 
 The following remain release gates rather than completed claims:
 
