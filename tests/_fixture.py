@@ -339,12 +339,14 @@ def encoded_rgb(width: int, height: int, offset: int, encoding: str, *, defect: 
         return raw
     if defect == "malformed":
         return b"not-a-valid-compressed-image"
-    actual_encoding = ({"jpeg": "png", "png": "jpeg"}[encoding] if defect == "wrong_format" else encoding)
+    actual_encoding = {"jpeg": "png", "png": "jpeg"}[encoding] if defect == "wrong_format" else encoding
     actual_width = width - 1 if defect == "dimensions" else width
     actual_height = height
     mode = "L" if defect == "mode" else "RGB"
-    pixels = bytes([offset % 256]) * (actual_width * actual_height) if mode == "L" else rgb(
-        actual_width, actual_height, offset
+    pixels = (
+        bytes([offset % 256]) * (actual_width * actual_height)
+        if mode == "L"
+        else rgb(actual_width, actual_height, offset)
     )
     output = BytesIO()
     with Image.frombytes(mode, (actual_width, actual_height), pixels) as image:

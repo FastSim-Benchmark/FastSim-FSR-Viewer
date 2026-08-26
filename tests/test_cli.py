@@ -17,7 +17,7 @@ def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         main(["--version"])
     assert version_exit.value.code == 0
-    assert capsys.readouterr().out.strip() == "fsr_viewer 0.1.0a11"
+    assert capsys.readouterr().out.strip() == "fsr_viewer 0.2.0a1"
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
     assert help_exit.value.code == 0
@@ -70,6 +70,78 @@ def test_cli_bounded_export_and_error_are_beginner_readable(tmp_path: Path, caps
     assert output.exists()
     assert main(["inspect", str(tmp_path / "missing.fsr")]) == 2
     assert "cannot open FSR input" in capsys.readouterr().err
+
+
+def test_cli_lists_training_formats_and_preflights_without_an_output(tmp_path: Path, capsys) -> None:
+    from .test_training_projection import _write_training_fixture
+
+    assert main(["training-formats", "--json"]) == 0
+    catalog = json.loads(capsys.readouterr().out)
+    assert {item["id"] for item in catalog["training"]} == {
+        "lerobot-v3",
+        "rlds-tfds",
+        "robomimic-hdf5",
+        "diffusion-policy-zarr",
+    }
+    source = _write_training_fixture(tmp_path / "training.fsr")
+    assert (
+        main(
+            [
+                "export-training",
+                str(source),
+                "--format",
+                "rlds-tfds",
+                "--limit",
+                "2",
+                "--preflight-only",
+                "--no-cameras",
+                "--invalid-action-policy",
+                "bootstrap-hold",
+            ]
+        )
+        == 0
+    )
+    preflight = json.loads(capsys.readouterr().out)
+    assert preflight["steps"] == 2
+    assert preflight["format"]["id"] == "rlds-tfds"
+    assert preflight["cameras"] == []
+    assert "ready" in preflight
+
+
+def test_training_existing_output_is_exit_two_without_traceback(tmp_path: Path, monkeypatch, capsys) -> None:
+    from .test_training_projection import _write_training_fixture
+
+    source = _write_training_fixture(tmp_path / "training.fsr")
+    output = tmp_path / "existing"
+    output.mkdir()
+    monkeypatch.setattr(
+        cli_module,
+        "preflight_training_export",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("non-preflight export must not project twice")),
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "write_training_dataset",
+        lambda *args, **kwargs: (_ for _ in ()).throw(FileExistsError(f"output already exists: {output}")),
+    )
+
+    assert (
+        main(
+            [
+                "export-training",
+                str(source),
+                "--format",
+                "rlds-tfds",
+                "--output",
+                str(output),
+                "--no-cameras",
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert "output already exists" in captured.err
+    assert "Traceback" not in captured.err
 
 
 @pytest.mark.parametrize("encoding", ("jpeg", "png"))

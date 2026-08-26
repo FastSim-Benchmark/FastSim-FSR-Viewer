@@ -22,10 +22,17 @@ const ROW_H = 38,
   TIMELINE_POINTS_PER_STREAM = 100,
   MIN_VISIBLE_TIMELINE_FRAMES = 100,
   LAYOUT_STORAGE_KEY = "fastsim-fsr-viewer.layout.v1";
+const TRAINING_FORMAT_IDS = new Set([
+  "lerobot-v3",
+  "rlds-tfds",
+  "robomimic-hdf5",
+  "diffusion-policy-zarr",
+]);
 const state = {
   streams: [],
   cameras: [],
   workspace: null,
+  trainingFormats: [],
   timeline: [],
   timelineByStream: new Map(),
   timelineRequestSerial: 0,
@@ -101,16 +108,18 @@ const state = {
 
 async function boot() {
   if (!token) throw new Error("Viewer session token is missing from the URL.");
-  const [health, inspect, streams, cameras, workspace] = await Promise.all([
+  const [health, inspect, streams, cameras, workspace, exportFormats] = await Promise.all([
     getJSON("/api/v1/health"),
     getJSON("/api/v1/inspect?gap_limit=20"),
     getJSON("/api/v1/streams"),
     getJSON("/api/v1/cameras"),
     getJSON("/api/v1/workspace"),
+    getJSON("/api/v1/export-formats"),
   ]);
   state.streams = streams.streams;
   state.cameras = cameras.cameras;
   state.workspace = workspace;
+  state.trainingFormats = exportFormats.training || [];
   state.streams.forEach((stream) => state.selected.add(stream.stream_id));
   state.cameras.forEach((camera) => state.visibleCameras.add(camera.camera));
   $("health").className = "badge online";
@@ -2489,13 +2498,47 @@ async function downloadJob(format, { streams, limit, range }) {
   toast(`${format.toUpperCase()} downloaded.`);
 }
 
+async function downloadTrainingJob(
+  format,
+  { cameras, includeCameras, datasetName, task, robotType, actionEncoding, invalidActionPolicy, limit, range },
+) {
+  const request = applyExportRange(
+    {
+      format,
+      cameras: includeCameras ? cameras : [],
+      include_cameras: includeCameras,
+      dataset_name: datasetName,
+      action_encoding: actionEncoding,
+      invalid_action_policy: invalidActionPolicy,
+      limit,
+    },
+    range,
+  );
+  if (task) request.task = task;
+  if (robotType) request.robot_type = robotType;
+  const descriptor = state.trainingFormats.find((item) => item.id === format);
+  const label = descriptor?.label || format;
+  toast(`${label} export queued`);
+  const completed = await createExportJob(api, request).then((job) =>
+    waitForExportJob(api, job, {
+      onProgress: (next) => toast(`${label} ${Math.round(next.progress * 100)}% — ${next.detail}`),
+    }),
+  );
+  const blob = await api(`/api/v1/export-jobs/${completed.id}/download`).then((response) => response.blob());
+  const safeName = datasetName.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[.-]+|[.-]+$/g, "") || "fastsim_dataset";
+  triggerDownload(blob, `${safeName}.${format}.zip`);
+  toast(`${label} downloaded.`);
+}
+
 function populateExportOptions() {
   const stream = $("export-stream"),
     streams = $("export-streams"),
-    camera = $("export-camera");
+    camera = $("export-camera"),
+    cameras = $("export-cameras");
   stream.replaceChildren();
   streams.replaceChildren();
   camera.replaceChildren();
+  cameras.replaceChildren();
   state.streams.forEach((item, index) => {
     stream.add(new Option(item.stream_id, item.stream_id, index === 0, index === 0));
     streams.add(
@@ -2507,8 +2550,23 @@ function populateExportOptions() {
       ),
     );
   });
-  state.cameras.forEach((item, index) =>
-    camera.add(new Option(item.camera, item.camera, index === 0, index === 0)),
+  state.cameras.forEach((item, index) => {
+    camera.add(new Option(item.camera, item.camera, index === 0, index === 0));
+    cameras.add(new Option(item.camera, item.camera, true, true));
+  });
+  state.trainingFormats.forEach((descriptor) => {
+    const option = $("export-format").querySelector(`option[value="${descriptor.id}"]`);
+    if (!option) return;
+    option.disabled = !descriptor.available;
+    option.textContent = descriptor.available ? descriptor.label : `${descriptor.label} — install training extras`;
+  });
+}
+
+function trainingFormatReady(descriptor, includeCameras, selectedCameraCount) {
+  if (!descriptor?.available) return false;
+  if (!includeCameras || selectedCameraCount === 0) return true;
+  return !(descriptor.conditional_requirements || []).some(
+    (requirement) => (requirement.missing_executables || []).length > 0,
   );
 }
 
@@ -2517,18 +2575,42 @@ function updateExportForm() {
     selection = $("export-range").querySelector('option[value="selection"]'),
     single = format === "jsonl" || format === "csv",
     multi = format === "fsr" || format === "bundle",
-    video = format === "mp4";
+    video = format === "mp4",
+    training = TRAINING_FORMAT_IDS.has(format),
+    descriptor = state.trainingFormats.find((item) => item.id === format);
   selection.disabled = !state.range;
   if (!state.range && $("export-range").value === "selection") $("export-range").value = "all";
   $("export-single-field").hidden = !single;
   $("export-multi-field").hidden = !multi;
   $("export-camera-field").hidden = !video;
   $("export-fps-field").hidden = !video;
-  $("export-note").textContent = video
-    ? "MP4 exports one camera."
-    : multi
-      ? "Choose up to 64 streams."
-      : "Choose one stream.";
+  $("export-cameras-field").hidden = !training;
+  $("export-camera-mode-field").hidden = !training;
+  $("export-dataset-name-field").hidden = !training;
+  $("export-task-field").hidden = !training;
+  $("export-robot-type-field").hidden = !training;
+  $("export-action-field").hidden = !training;
+  $("export-invalid-action-field").hidden = !training;
+  const includeCameras = $("export-camera-mode").value === "include";
+  $("export-cameras").disabled = training && !includeCameras;
+  $("export-limit-label").textContent = training ? "Training step limit" : "Record limit";
+  const selectedCameraCount = $("export-cameras").selectedOptions.length,
+    formatReady = !training || trainingFormatReady(descriptor, includeCameras, selectedCameraCount);
+  $("export-submit").disabled = !formatReady;
+  const cameraDependency = (descriptor?.conditional_requirements || []).find(
+    (requirement) => (requirement.missing_executables || []).length > 0,
+  );
+  $("export-note").textContent = training
+    ? formatReady
+      ? `${descriptor.summary} Reward, success and task semantics are never invented.`
+      : descriptor?.available && includeCameras && selectedCameraCount > 0 && cameraDependency
+        ? `Camera export requires: ${cameraDependency.missing_executables.join(", ")}. Select state and action only, or install the missing encoder.`
+        : descriptor?.install || "Install the optional training dependencies to use this exporter."
+    : video
+      ? "MP4 exports one camera."
+      : multi
+        ? "Choose up to 64 streams."
+        : "Choose one stream.";
 }
 
 function openExportDialog() {
@@ -2566,6 +2648,30 @@ async function submitExport(event) {
       if (!Number.isFinite(fps) || fps <= 0 || fps > 240)
         throw new Error("Frame rate must be in (0, 240].");
       await downloadCameraMp4({ camera, fps, limit, range });
+      return;
+    }
+    if (TRAINING_FORMAT_IDS.has(format)) {
+      const cameras = [...$("export-cameras").selectedOptions].map((option) => option.value),
+        includeCameras = $("export-camera-mode").value === "include",
+        datasetName = $("export-dataset-name").value.trim(),
+        task = $("export-task").value.trim(),
+        robotType = $("export-robot-type").value.trim(),
+        actionEncoding = $("export-action-encoding").value,
+        invalidActionPolicy = $("export-invalid-action-policy").value;
+      if (!datasetName) throw new Error("Enter a dataset name.");
+      if (includeCameras && state.cameras.length && !cameras.length)
+        throw new Error("Select at least one RGB camera or choose state and action only.");
+      await downloadTrainingJob(format, {
+        cameras,
+        includeCameras,
+        datasetName,
+        task,
+        robotType,
+        actionEncoding,
+        invalidActionPolicy,
+        limit,
+        range,
+      });
       return;
     }
     const streams = [...$("export-streams").selectedOptions].map((option) => option.value);
@@ -3030,6 +3136,7 @@ $("export-close").onclick = closeExportDialog;
 $("export-cancel").onclick = closeExportDialog;
 $("export-format").onchange = updateExportForm;
 $("export-range").onchange = updateExportForm;
+$("export-camera-mode").onchange = updateExportForm;
 $("export-form").onsubmit = submitExport;
 $("export-dialog").addEventListener("click", (event) => {
   if (event.target === $("export-dialog")) closeExportDialog();

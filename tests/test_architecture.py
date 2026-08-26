@@ -137,7 +137,14 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
         "export-stream",
         "export-streams",
         "export-camera",
+        "export-cameras",
+        "export-camera-mode",
         "export-fps",
+        "export-dataset-name",
+        "export-task",
+        "export-robot-type",
+        "export-action-encoding",
+        "export-invalid-action-policy",
         "export-cancel",
         "export-submit",
     }
@@ -170,6 +177,15 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
     assert "MIN_VISIBLE_TIMELINE_FRAMES = 100" in app
     assert "visibleTimelineRanges" in app
     assert 'query.set("generation"' in app
+    for format_id in ("lerobot-v3", "rlds-tfds", "robomimic-hdf5", "diffusion-policy-zarr"):
+        assert f'value="{format_id}"' in page
+        assert f'"{format_id}"' in app
+    assert 'id="export-task" type="text" maxlength="4096"' in page
+    assert "request.robot_type = robotType" in app
+    assert "trainingFormatReady" in app
+    assert "selectedCameraCount === 0" in app
+    assert 'getJSON("/api/v1/export-formats")' in app
+    assert "downloadTrainingJob" in app
 
 
 def test_viewer_uses_the_shared_fastsim_workstation_visual_language() -> None:
@@ -215,9 +231,9 @@ def test_rich_camera_and_state_surfaces_preserve_safe_dynamic_dom_contracts() ->
         "stream.kind || typeFor(stream, 1)",
         "frame.dataset.tooltip =",
         'frame.removeAttribute("title")',
-        'function renderEntityState(values)',
-        'function stateValue(value, depth = 0)',
-        'function installTooltips()',
+        "function renderEntityState(values)",
+        "function stateValue(value, depth = 0)",
+        "function installTooltips()",
     ):
         assert contract in app
     assert '$("entity-state").textContent = JSON.stringify' not in app

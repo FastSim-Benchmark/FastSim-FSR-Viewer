@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 from fastsim_recording_format import FSRCodecError, FSRReader, FSRTypedReader
 
-from fastsim_fsr_viewer import FSRDocument, RangeQuery, ViewerInputError, ViewerStateError
+from fastsim_fsr_viewer import (
+    FSRDocument,
+    RangeQuery,
+    ViewerInputError,
+    ViewerLimits,
+    ViewerStateError,
+)
 from fastsim_fsr_viewer.cache import PreparedFrameCache, PreparedFrameCacheError
 from fastsim_fsr_viewer.document import (
     _decimate_comparison_samples,
@@ -42,6 +48,47 @@ def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
         assert streams["control.applied"]["payload_codec"] == "fastsim-applied-control-frame-json-v1"
         assert streams["control.results"]["kind"] == "control.results"
         assert document._typed_reader is None  # noqa: SLF001 - proves the lazy boundary
+
+
+def test_manifest_accessor_does_not_scan_stream_summaries(tmp_path: Path, monkeypatch) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        monkeypatch.setattr(
+            document,
+            "stream_summaries",
+            lambda: (_ for _ in ()).throw(AssertionError("stream indexes were scanned")),
+        )
+        manifest = document.manifest()
+        assert manifest["run_id"] == "viewer-fixture"
+
+
+@pytest.mark.parametrize(("count", "has_more"), ((2, False), (3, True)))
+def test_record_ref_page_distinguishes_exact_cap_from_cap_plus_one(
+    tmp_path: Path,
+    count: int,
+    has_more: bool,
+) -> None:
+    source = write_bulk_observation_fixture(tmp_path / f"records-{count}.fsr", count=count, value_bytes=1)
+    limits = ViewerLimits(max_export_records=2)
+    with FSRDocument.open(source, limits=limits) as document:
+        page = document.record_ref_page("observations.bulk", limit=2)
+        compatible = document.record_refs("observations.bulk", limit=2)
+
+    assert [ref.tick for ref in page.items] == [0, 1]
+    assert page.has_more is has_more
+    assert compatible == page.items
+
+
+def test_record_ref_page_has_more_applies_after_query_filtering(tmp_path: Path) -> None:
+    source = write_bulk_observation_fixture(tmp_path / "records-filtered.fsr", count=3, value_bytes=1)
+    with FSRDocument.open(source, limits=ViewerLimits(max_export_records=2)) as document:
+        page = document.record_ref_page(
+            "observations.bulk",
+            query=RangeQuery(generation=1, start_tick=1, end_tick=2),
+            limit=2,
+        )
+
+    assert [ref.tick for ref in page.items] == [1, 2]
+    assert page.has_more is False
 
 
 def test_timeline_is_globally_ordered_filtered_and_cursor_paginated(tmp_path: Path) -> None:

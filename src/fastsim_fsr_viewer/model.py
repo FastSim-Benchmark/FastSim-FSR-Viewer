@@ -17,6 +17,8 @@ class ViewerLimits:
     max_timeline_points: int = 20_000
     max_decode_records: int = 100_000
     max_export_records: int = 100_000
+    max_training_scalar_values: int = 6_000_000
+    max_training_input_bytes: int = 256 << 20
     max_export_bytes: int = 512 << 20
     max_http_response_bytes: int = 128 << 20
     max_image_pixels: int = 64_000_000

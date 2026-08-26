@@ -248,9 +248,7 @@ class PreparedFrameCache:
                     + len(manifest_payload)
                 )
                 if predicted_size > budget:
-                    raise PreparedFrameCacheError(
-                        f"prepared frame would exceed the {budget}-byte namespace budget"
-                    )
+                    raise PreparedFrameCacheError(f"prepared frame would exceed the {budget}-byte namespace budget")
             namespace = self._ensure_namespace(digest)
             _unlink_regular_or_symlink(namespace / "complete.json")
             manifest_path, png_path = self._entry_paths(namespace, key)
@@ -260,9 +258,7 @@ class PreparedFrameCache:
             self._touch(namespace)
             if budget is not None and _tree_size(namespace) > budget:
                 _remove_tree_without_following_links(namespace)
-                raise PreparedFrameCacheError(
-                    f"prepared frame would exceed the {budget}-byte namespace budget"
-                )
+                raise PreparedFrameCacheError(f"prepared frame would exceed the {budget}-byte namespace budget")
             self._puts += 1
 
     def is_complete(self, file_sha256: str, expected_entries: int, source_size_bytes: int) -> bool:
@@ -338,9 +334,7 @@ class PreparedFrameCache:
                 _unlink_regular_or_symlink(completion_path)
                 if _tree_size(namespace) > budget:
                     _remove_tree_without_following_links(namespace)
-                raise PreparedFrameCacheError(
-                    f"completion manifest would exceed the {budget}-byte namespace budget"
-                )
+                raise PreparedFrameCacheError(f"completion manifest would exceed the {budget}-byte namespace budget")
 
     def invalidate_namespace(self, file_sha256: str) -> bool:
         """Remove one digest/version namespace for an explicit rebuild."""

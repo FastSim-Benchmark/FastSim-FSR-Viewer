@@ -46,13 +46,23 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a11` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
+Viewer `0.2.0a1` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
 validation, the indexed reader, and simulator-free typed decoding. The Viewer gives
 the typed decoder its already validated public `FSRReader`, so camera and state reads
 do not scan the recording a second time. The image extra decodes the Recorder's
 default JPEG and optional PNG frames while preserving legacy raw RGB24 support.
 Installing the Viewer does not install
 FastSim Core, a control plugin, or a simulator backend.
+
+Standard robot-learning exports are optional and remain outside the Viewer hot path:
+
+```bash
+python -m pip install "fastsim-fsr-viewer[training]"
+```
+
+This extra provides PyArrow/Parquet, TFDS, HDF5, and Zarr writers without installing
+TensorFlow, PyTorch, or a simulator. LeRobot video output also requires `ffmpeg` on
+`PATH`. Use `fsr_viewer training-formats` to see the readiness of every writer.
 
 For source development:
 
@@ -209,6 +219,50 @@ export paths. HTTP range exports encode one record at a time into a bounded spoo
 moves to a temporary file after 1 MiB; they do not retain an entire decoded range and
 multiple encoded copies in memory.
 
+### Robot-learning datasets
+
+The Viewer exports one generation-aware, clock-aligned episode projection to four
+training ecosystems:
+
+| Format ID | Native representation | Contract |
+| --- | --- | --- |
+| `lerobot-v3` | Parquet + per-camera MP4 + relational metadata | LeRobotDataset v3 |
+| `rlds-tfds` | TFRecord + TFDS metadata with nested episode steps | RLDS / TFDS |
+| `robomimic-hdf5` | HDF5 `data/demo_N` trajectories | robomimic compatibility profile |
+| `diffusion-policy-zarr` | Zarr v2 `data/*` + `meta/episode_ends` | Diffusion Policy compatibility profile |
+
+```bash
+fsr_viewer export-training run.fsr \
+  --format lerobot-v3 \
+  --output droid-demo.zip \
+  --camera acceptance \
+  --task "Move the arm through four joint targets"
+
+# A non-.zip output is the native dataset directory.
+fsr_viewer export-training run.fsr \
+  --format diffusion-policy-zarr \
+  --output droid-diffusion-policy \
+  --no-cameras
+```
+
+Measured joint position is the training clock. Camera frames use the latest frame at
+or before each state tick. The action stored beside observation `i` is the causal
+position command leading to observation `i+1`; the final observation has no outgoing
+action. Sparse applied control is expanded with zero-order hold. The default
+`bootstrap-hold` policy preserves neutral holds with explicit validity bits, while
+`--invalid-action-policy reject` provides a strict path. Resets split episodes,
+boundaries without explicit task-terminal semantics are truncated, and intersecting
+FSR gaps fail closed. Every artifact contains
+`fastsim_export_manifest.json`; task, reward, success, and terminal semantics are never
+invented when the recording does not contain them.
+
+Numeric-only exports do not discover or scan camera records, and a selected camera
+does not incur work for unselected streams. Export results distinguish source
+observations from physical output samples: RLDS keeps N observation steps, while the
+three transition-oriented formats write N-1 samples. HTTP export jobs project once
+inside a cancellable worker. RLDS applies a 256 MiB default per-episode working-memory
+gate before TFDS materialization.
+
 ## Local service API
 
 The Web frontend and read service are separate layers. All data endpoints require the
@@ -230,7 +284,9 @@ is not sent to the server by the browser.
 | `GET /api/v1/workspace`, `/entity-state`, `/current-values` | Manifest-backed hierarchy, bounded entity state and cursor values |
 | `GET /api/v1/joint-comparison` | Declared-axis applied target, measured position and error with bounded LOD |
 | `GET /api/v1/export` | Legacy bounded JSONL/CSV and synchronous MP4 download |
-| `POST /api/v1/export-jobs` | Create bounded FSR subset, multi-stream JSONL/CSV Bundle, or MP4 job |
+| `GET /api/v1/export-formats` | Training-format catalog, dependency readiness, and compatibility level |
+| `POST /api/v1/training-preflight` | Inspect aligned steps, cameras, action coverage, and missing semantics |
+| `POST /api/v1/export-jobs` | Create bounded FSR subset, Bundle, MP4, or standard training-dataset job |
 | `GET /api/v1/export-jobs/{id}` / `{id}/download` | Poll job state/progress or download only an atomically completed artifact |
 | `POST /api/v1/export-jobs/{id}/cancel` | Request cancellation; partial artifact is not downloadable |
 | `POST /api/v1/shutdown` | Close the file and loopback listener |

@@ -13,7 +13,9 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from functools import wraps
+from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
@@ -22,6 +24,7 @@ from fastsim_recording_format import (
     FSRError,
     FSRReader,
     FSRTypedReader,
+    GapRecord,
     NumericFrame,
     RecordRef,
     RGBFrame,
@@ -39,6 +42,14 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Owner = TypeVar("_Owner", bound="_OperationOwner")
 _MISSING = object()
+
+
+@dataclass(frozen=True, slots=True)
+class RecordRefPage:
+    """One bounded index page with explicit overflow information."""
+
+    items: tuple[RecordRef, ...]
+    has_more: bool
 
 
 class _OperationOwner(Protocol):
@@ -170,6 +181,17 @@ class FSRDocument:
     def closed(self) -> bool:
         with self._state:
             return self._closed
+
+    @_leased
+    def manifest(self) -> dict[str, Any]:
+        """Return the validated recording manifest without scanning stream indexes."""
+
+        self._require_open()
+        with self._index_lock:
+            value = to_json_value(self._reader.manifest)
+        if not isinstance(value, dict):
+            raise ViewerInputError("FSR manifest is not a JSON object")
+        return value
 
     @_leased
     def inspect(self, *, gap_detail_limit: int = 100) -> dict[str, Any]:
@@ -426,6 +448,116 @@ class FSRDocument:
     @_leased
     def camera_rgb_stream_id(self, camera: str) -> str:
         return self._camera_stream(camera, "rgb").stream_id
+
+    @_leased
+    def record_refs(
+        self,
+        stream_id: str | None = None,
+        *,
+        query: RangeQuery | None = None,
+        limit: int | None = None,
+    ) -> tuple[RecordRef, ...]:
+        """Return bounded immutable record references without decoding payloads.
+
+        This is the public index boundary for offline projections. Callers never
+        need access to the document's private format reader.
+        """
+
+        return self._record_ref_page(stream_id, query=query, limit=limit).items
+
+    @_leased
+    def record_ref_page(
+        self,
+        stream_id: str | None = None,
+        *,
+        query: RangeQuery | None = None,
+        limit: int | None = None,
+    ) -> RecordRefPage:
+        """Return at most ``limit`` references and whether another match exists.
+
+        Unlike inferring overflow from ``len(record_refs(...)) == limit``, the
+        explicit ``has_more`` bit distinguishes an exact-cap result from a
+        truncated result without decoding record payloads.
+        """
+
+        return self._record_ref_page(stream_id, query=query, limit=limit)
+
+    def _record_ref_page(
+        self,
+        stream_id: str | None,
+        *,
+        query: RangeQuery | None,
+        limit: int | None,
+    ) -> RecordRefPage:
+        self._require_open()
+        cap = self._limits.max_export_records if limit is None else limit
+        if type(cap) is not int or not 1 <= cap <= self._limits.max_export_records:
+            raise ViewerLimitError(f"record-ref limit must be in [1,{self._limits.max_export_records}]")
+        effective_query = query or RangeQuery()
+        with self._index_lock:
+            if stream_id is None:
+                refs = self._reader.records()
+            else:
+                if stream_id not in self._streams:
+                    raise KeyError(stream_id)
+                refs = self._reader.records(stream_id)
+            values = tuple(islice(self._iter_matching_refs(refs, effective_query), cap + 1))
+        return RecordRefPage(items=values[:cap], has_more=len(values) > cap)
+
+    @_leased
+    def gap_refs(
+        self,
+        stream_id: str | None = None,
+        *,
+        query: RangeQuery | None = None,
+        limit: int | None = None,
+    ) -> tuple[RecordRef, ...]:
+        """Return bounded gap references whose intervals intersect ``query``.
+
+        Gaps do not carry simulation timestamps. A simulation-time query therefore
+        includes every gap in the selected generation, which is the safe fail-closed
+        interpretation for training-data export.
+        """
+
+        self._require_open()
+        cap = self._limits.max_export_records if limit is None else limit
+        if type(cap) is not int or not 1 <= cap <= self._limits.max_export_records:
+            raise ViewerLimitError(f"gap-ref limit must be in [1,{self._limits.max_export_records}]")
+        effective_query = query or RangeQuery()
+        with self._index_lock:
+            refs = self._reader.gaps(stream_id)
+            result: list[RecordRef] = []
+            for ref in refs:
+                gap = self._reader.read_gap(ref)
+                if _gap_intersects(gap, effective_query):
+                    result.append(ref)
+                    if len(result) >= cap:
+                        break
+            return tuple(result)
+
+    @_leased
+    def camera_rgb_frame(self, ref: RecordRef) -> RGBFrame:
+        """Lazily decode one exact, document-owned RGB reference to RGB24."""
+
+        self._require_open()
+        if not isinstance(ref, RecordRef) or ref.kind != "record":
+            raise TypeError("camera RGB reference must be a RecordRef for a data record")
+        owned = self._find_ref(ref.stream_id, ref.record_sequence)
+        if (
+            owned is None
+            or owned.kind != "record"
+            or owned.generation != ref.generation
+            or owned.tick != ref.tick
+            or owned.sim_time_s != ref.sim_time_s
+        ):
+            raise KeyError((ref.stream_id, ref.record_sequence))
+        stream = self._streams[owned.stream_id]
+        if _camera_role(stream) != "rgb":
+            raise ViewerInputError(f"stream {owned.stream_id!r} is not an RGB camera stream")
+        record = self._decode_ref(owned)
+        if not isinstance(record.decoded, RGBFrame):
+            raise ViewerInputError(f"camera stream {owned.stream_id!r} did not decode to RGB24")
+        return record.decoded
 
     @_leased
     def timeline(
@@ -1304,6 +1436,24 @@ def _clock_json(ref: RecordRef) -> dict[str, Any]:
         "tick": ref.tick,
         "sim_time_s": ref.sim_time_s,
     }
+
+
+def _gap_intersects(gap: GapRecord, query: RangeQuery) -> bool:
+    """Return whether an interval-valued gap can affect a selected range."""
+
+    if query.generation is not None and gap.generation != query.generation:
+        return False
+    if query.start_record_sequence is not None and gap.last_record_sequence < query.start_record_sequence:
+        return False
+    if query.end_record_sequence is not None and gap.first_record_sequence > query.end_record_sequence:
+        return False
+    if query.after_record_sequence is not None and gap.last_record_sequence <= query.after_record_sequence:
+        return False
+    if query.start_tick is not None and gap.last_tick < query.start_tick:
+        return False
+    # Gap frames intentionally have no simulation timestamp, so a time-bounded query
+    # cannot prove that a same-generation gap lies outside its selection.
+    return query.end_tick is None or gap.first_tick <= query.end_tick
 
 
 def _camera_role(stream: StreamDefinition) -> str | None:

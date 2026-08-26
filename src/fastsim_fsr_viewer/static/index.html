@@ -293,11 +293,19 @@
         <div class="export-grid">
           <label>Format
             <select id="export-format">
-              <option value="fsr">FSR subset</option>
-              <option value="bundle">JSONL + CSV bundle</option>
-              <option value="jsonl">JSONL</option>
-              <option value="csv">CSV</option>
-              <option value="mp4">MP4</option>
+              <optgroup label="Recording outputs">
+                <option value="fsr">FSR subset</option>
+                <option value="bundle">JSONL + CSV bundle</option>
+                <option value="jsonl">JSONL</option>
+                <option value="csv">CSV</option>
+                <option value="mp4">MP4</option>
+              </optgroup>
+              <optgroup label="Training datasets">
+                <option value="lerobot-v3">LeRobotDataset v3</option>
+                <option value="rlds-tfds">RLDS / TFDS</option>
+                <option value="robomimic-hdf5">robomimic HDF5</option>
+                <option value="diffusion-policy-zarr">Diffusion Policy Zarr</option>
+              </optgroup>
             </select>
           </label>
           <label>Range
@@ -306,7 +314,7 @@
               <option value="selection">Timeline selection</option>
             </select>
           </label>
-          <label>Record limit
+          <label><span id="export-limit-label">Record limit</span>
             <input id="export-limit" type="number" min="1" max="100000" value="2000" inputmode="numeric" />
           </label>
           <label id="export-single-field">Stream
@@ -318,8 +326,39 @@
           <label id="export-camera-field">Camera
             <select id="export-camera"></select>
           </label>
+          <label id="export-cameras-field" class="export-wide" hidden>RGB cameras
+            <select id="export-cameras" multiple></select>
+          </label>
+          <label id="export-camera-mode-field" hidden>Image data
+            <select id="export-camera-mode">
+              <option value="include">Include selected RGB cameras</option>
+              <option value="omit">State and action only</option>
+            </select>
+          </label>
           <label id="export-fps-field">Frame rate
             <input id="export-fps" type="number" min="1" max="240" step="1" value="30" inputmode="decimal" />
+          </label>
+          <label id="export-dataset-name-field" hidden>Dataset name
+            <input id="export-dataset-name" type="text" maxlength="128" value="fastsim_dataset" />
+          </label>
+          <label id="export-task-field" hidden>Task language <span class="optional">optional</span>
+            <input id="export-task" type="text" maxlength="4096" placeholder="e.g. Place the cup on the tray" />
+          </label>
+          <label id="export-robot-type-field" hidden>Robot type <span class="optional">optional</span>
+            <input id="export-robot-type" type="text" maxlength="256" placeholder="e.g. droid" />
+          </label>
+          <label id="export-action-field" hidden>Action encoding
+            <select id="export-action-encoding">
+              <option value="format-default">Format default</option>
+              <option value="physical">Physical joint units</option>
+              <option value="minmax">Normalize to [-1, 1]</option>
+            </select>
+          </label>
+          <label id="export-invalid-action-field" hidden>Missing applied controls
+            <select id="export-invalid-action-policy">
+              <option value="bootstrap-hold">Reconstruct a neutral hold</option>
+              <option value="reject">Reject incomplete transitions</option>
+            </select>
           </label>
         </div>
 

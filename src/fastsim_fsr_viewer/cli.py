@@ -21,6 +21,8 @@ from .errors import ViewerError, ViewerStateError
 from .exporter import export_csv, export_jsonl, export_mp4, export_png
 from .model import RangeQuery, ViewerLimits
 from .server import ViewerService
+from .training.export import export_training_archive, preflight_training_export, write_training_dataset
+from .training.registry import TrainingExportOptions, training_format_catalog, training_format_descriptors
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -34,7 +36,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     try:
         return int(parsed.handler(parsed))
-    except (ViewerError, KeyError, ValueError) as error:
+    except (ViewerError, KeyError, ValueError, FileExistsError) as error:
         print(f"fsr-view: {error}", file=sys.stderr)
         return 2
 
@@ -95,6 +97,58 @@ def _parser(prog: str = "fsr_viewer") -> argparse.ArgumentParser:
     export.add_argument("--timeout", type=float, default=120.0, help="MP4 encoder timeout in seconds")
     _file_limit(export)
     export.set_defaults(handler=_export)
+
+    training = commands.add_parser(
+        "export-training",
+        help="export aligned episodes in a standard robot-learning dataset format",
+    )
+    training.add_argument("file", type=Path)
+    training.add_argument(
+        "--format",
+        required=True,
+        choices=tuple(descriptor.id for descriptor in training_format_descriptors()),
+    )
+    training.add_argument("--output", type=Path, help="native directory, or a .zip archive")
+    training.add_argument("--dataset-name", default="fastsim_dataset")
+    training.add_argument(
+        "--camera",
+        action="append",
+        default=[],
+        help="RGB camera to include; repeat to select several",
+    )
+    training.add_argument(
+        "--no-cameras",
+        action="store_true",
+        help="export only numeric state/action data even when the FSR contains cameras",
+    )
+    training.add_argument("--task", help="optional language task supplied by the dataset author")
+    training.add_argument("--robot-type", help="optional robot type metadata")
+    training.add_argument(
+        "--action-encoding",
+        choices=("format-default", "physical", "minmax"),
+        default="format-default",
+        help="preserve physical units or explicitly normalize actions",
+    )
+    training.add_argument(
+        "--invalid-action-policy",
+        choices=("bootstrap-hold", "reject"),
+        default="bootstrap-hold",
+        help="retain reconstructed bootstrap/hold actions with validity bits, or reject them",
+    )
+    training.add_argument("--generation", type=int)
+    training.add_argument("--start-tick", type=int)
+    training.add_argument("--end-tick", type=int)
+    training.add_argument("--start-time", type=float)
+    training.add_argument("--end-time", type=float)
+    training.add_argument("--limit", type=int)
+    training.add_argument("--preflight-only", action="store_true", help="report available semantics without writing")
+    training.add_argument("--force", action="store_true", help="replace the explicitly named output")
+    _file_limit(training)
+    training.set_defaults(handler=_export_training)
+
+    formats = commands.add_parser("training-formats", help="list robot-learning export formats and dependencies")
+    formats.add_argument("--json", action="store_true")
+    formats.set_defaults(handler=_training_formats)
 
     desktop = commands.add_parser("desktop", help="install the Linux .fsr desktop association for the current user")
     desktop.add_argument("action", choices=("install",))
@@ -245,6 +299,75 @@ def _export(parsed: argparse.Namespace) -> int:
                 timeout_s=parsed.timeout,
             )
     print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _export_training(parsed: argparse.Namespace) -> int:
+    query = RangeQuery(
+        generation=parsed.generation,
+        start_tick=parsed.start_tick,
+        end_tick=parsed.end_tick,
+        start_sim_time_s=parsed.start_time,
+        end_sim_time_s=parsed.end_time,
+    )
+    options = TrainingExportOptions(
+        dataset_name=parsed.dataset_name,
+        cameras=tuple(parsed.camera),
+        task=parsed.task,
+        robot_type=parsed.robot_type,
+        action_encoding=parsed.action_encoding,
+        invalid_action_policy=parsed.invalid_action_policy,
+        include_cameras=not parsed.no_cameras,
+    )
+    with FSRDocument.open(parsed.file, limits=_limits(parsed)) as document:
+        if parsed.preflight_only:
+            preflight = preflight_training_export(
+                document,
+                parsed.format,
+                query=query,
+                limit=parsed.limit,
+                options=options,
+            )
+            print(json.dumps(preflight, indent=2, sort_keys=True))
+            return 0
+        if parsed.output is None:
+            raise ValueError("--output is required unless --preflight-only is used")
+        if parsed.output.suffix.lower() == ".zip":
+            result = export_training_archive(
+                document,
+                parsed.format,
+                parsed.output,
+                query=query,
+                limit=parsed.limit,
+                options=options,
+                force=parsed.force,
+                max_bytes=document.limits.max_export_bytes,
+            )
+        else:
+            result = write_training_dataset(
+                document,
+                parsed.format,
+                parsed.output,
+                query=query,
+                limit=parsed.limit,
+                options=options,
+                force=parsed.force,
+                max_bytes=document.limits.max_export_bytes,
+            )
+    result_payload = dict(result)
+    export_preflight = result_payload.pop("preflight")
+    print(json.dumps({"preflight": export_preflight, "result": result_payload}, indent=2, sort_keys=True))
+    return 0
+
+
+def _training_formats(parsed: argparse.Namespace) -> int:
+    catalog = training_format_catalog()
+    if parsed.json:
+        print(json.dumps({"schema": "fastsim-fsr-viewer-export-formats/1", "training": catalog}, indent=2))
+        return 0
+    for item in catalog:
+        status = "ready" if item["available"] else "optional dependencies missing"
+        print(f"{item['id']:<26} {status:<30} {item['label']}")
     return 0
 
 

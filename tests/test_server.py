@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import socket
 import threading
@@ -8,6 +9,7 @@ import time
 import tracemalloc
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -192,6 +194,134 @@ def test_async_export_job_publishes_a_reopenable_fsr_subset(tmp_path: Path) -> N
             assert subset.inspect()["counts"]["records"] == 1
     finally:
         service.close()
+
+
+def test_async_export_download_honors_http_response_byte_limit(tmp_path: Path, monkeypatch) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    service = ViewerService(document, token=TOKEN)
+
+    @contextmanager
+    def oversized_completed_file(job_id: str):
+        assert job_id == "complete"
+        yield (
+            io.BytesIO(b"not-streamed"),
+            document.limits.max_http_response_bytes + 1,
+            "application/zip",
+            "result.zip",
+        )
+
+    monkeypatch.setattr(service._jobs, "completed_file", oversized_completed_file)  # noqa: SLF001
+    service.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            request(service, "/api/v1/export-jobs/complete/download")
+        error = caught.value
+        try:
+            assert error.code == 400
+            payload = json.load(error)
+        finally:
+            error.close()
+        assert payload["error"]["code"] == "INVALID_REQUEST"
+        assert "HTTP response limit" in payload["error"]["message"]
+    finally:
+        service.close()
+
+
+def test_training_format_catalog_and_preflight_are_machine_readable(tmp_path: Path) -> None:
+    from .test_training_projection import _write_training_fixture
+
+    service = ViewerService(FSRDocument.open(_write_training_fixture(tmp_path / "training.fsr")), token=TOKEN)
+    service.start()
+    try:
+        with request(service, "/api/v1/export-formats") as response:
+            catalog = json.load(response)
+        assert catalog["schema"] == "fastsim-fsr-viewer-export-formats/1"
+        assert {item["id"] for item in catalog["training"]} == {
+            "lerobot-v3",
+            "rlds-tfds",
+            "robomimic-hdf5",
+            "diffusion-policy-zarr",
+        }
+        robomimic = next(item for item in catalog["training"] if item["id"] == "robomimic-hdf5")
+        assert robomimic["compatibility"] == "compatibility-profile"
+        lerobot = next(item for item in catalog["training"] if item["id"] == "lerobot-v3")
+        assert lerobot["conditional_requirements"][0]["required_executables"] == ["ffmpeg"]
+        with post_json(
+            service,
+            "/api/v1/training-preflight",
+            {
+                "format": "rlds-tfds",
+                "limit": 3,
+                "cameras": ["front"],
+                "task": "move the arm",
+                "invalid_action_policy": "bootstrap-hold",
+            },
+        ) as response:
+            preflight = json.load(response)
+        assert preflight["schema"] == "fastsim-fsr-training-preflight/1"
+        assert preflight["steps"] == 3
+        assert preflight["format"]["id"] == "rlds-tfds"
+        assert preflight["cameras"] == ["front"]
+        assert preflight["semantics"]["task"] == "provided"
+        assert preflight["semantics"]["reward"] == "unavailable"
+        assert "ready" in preflight
+    finally:
+        service.close()
+
+
+def test_service_close_waits_for_export_worker_before_document_close(tmp_path: Path, monkeypatch) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    service = ViewerService(document, token=TOKEN)
+    started = threading.Event()
+    observed_document_state: list[bool] = []
+
+    def cancellable_write(job, output: Path) -> None:
+        output.write_bytes(b"partial")
+        started.set()
+        assert job.cancel.wait(timeout=2)
+        observed_document_state.append(document.closed)
+
+    monkeypatch.setattr(service._jobs, "_write", cancellable_write)  # noqa: SLF001 - shutdown contract
+    service._jobs.submit(  # noqa: SLF001 - shutdown contract
+        server_module.ExportRequest(format="fsr", streams=("observations.numeric",))
+    )
+    assert started.wait(timeout=1)
+    service.close()
+    assert observed_document_state == [False]
+    assert document.closed is True
+
+
+def test_service_close_can_retry_after_an_export_worker_timeout(tmp_path: Path, monkeypatch) -> None:
+    document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
+    service = ViewerService(document, token=TOKEN)
+    service._jobs._close_timeout_s = 0.02  # noqa: SLF001 - exercises bounded cleanup retry
+    started = threading.Event()
+    release = threading.Event()
+
+    def uncooperative_write(job, output: Path) -> None:
+        del job
+        output.write_bytes(b"partial")
+        started.set()
+        release.wait(timeout=2)
+
+    monkeypatch.setattr(service._jobs, "_write", uncooperative_write)  # noqa: SLF001
+    service._jobs.submit(  # noqa: SLF001
+        server_module.ExportRequest(format="fsr", streams=("observations.numeric",))
+    )
+    assert started.wait(timeout=1)
+    root = service._jobs._root  # noqa: SLF001 - verifies retained cleanup ownership
+    with pytest.raises(RuntimeError, match="did not stop within"):
+        service.close()
+    assert document.closed is False
+    assert service._closed is False  # noqa: SLF001 - close remains retriable
+    assert root.exists()
+
+    release.set()
+    service._jobs._close_timeout_s = 1.0  # noqa: SLF001
+    service.close()
+    assert document.closed is True
+    assert service._closed is True  # noqa: SLF001
+    assert not root.exists()
 
 
 def test_api_requires_token_and_rejects_dns_rebinding_host(tmp_path: Path) -> None:

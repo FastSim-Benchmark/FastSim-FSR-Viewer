@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim-fsr-viewer"
-version = "0.1.0a11"
+version = "0.2.0a1"
 description = "Simulator-free desktop and browser viewer for FastSim FSR recordings"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
@@ -15,6 +15,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+training = [
+  "google-crc32c>=1.6,<2",
+  "h5py>=3.10,<4",
+  "numcodecs>=0.12,<0.16",
+  "numpy>=1.26,<3",
+  "pyarrow>=18,<26",
+  "tensorflow-datasets>=4.9.9,<5",
+  "zarr>=2.18,<3",
+]
 dev = [
   "build>=1.2,<2",
   "mypy>=1.11",

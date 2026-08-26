@@ -42,11 +42,21 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a11` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
+Viewer `0.2.0a1` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
 无仿真器的类型化解码都由该包提供。Viewer 把已经校验完成的公共 `FSRReader` 交给类型化
 解码器，因此读取相机或状态时不会再次扫描整份录制。图像 extra 可以读取 Recorder 默认的
 JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
 控制插件或任何仿真后端。
+
+标准机器人训练数据导出是可选功能，并且不进入 Viewer 的播放热路径：
+
+```bash
+python -m pip install "fastsim-fsr-viewer[training]"
+```
+
+这个 extra 提供 PyArrow/Parquet、TFDS、HDF5 和 Zarr 写入能力，不会安装 TensorFlow、
+PyTorch 或仿真器。LeRobot 视频导出还要求 `PATH` 中存在 `ffmpeg`。运行
+`fsr_viewer training-formats` 可以查看每个导出器是否就绪。
 
 源码开发环境：
 
@@ -191,6 +201,45 @@ Web 应用也支持指定范围下载 JSONL 和 CSV。默认不会把相机像�
 是明确的图像导出路径。HTTP 范围导出逐条编码到有界 spool，超过 1 MiB 后转移到临时
 文件，不会同时在内存中保留完整解码范围和多份编码结果。
 
+### 机器人学习训练集
+
+Viewer 把同一份感知 generation/reset、完成时钟对齐的 episode 投影导出到四种训练生态：
+
+| 格式 ID | 原生组织方式 | 兼容定义 |
+| --- | --- | --- |
+| `lerobot-v3` | Parquet + 分相机 MP4 + 关系型元数据 | LeRobotDataset v3 |
+| `rlds-tfds` | TFRecord + TFDS 元数据，episode 内嵌 steps | RLDS / TFDS |
+| `robomimic-hdf5` | HDF5 `data/demo_N` 轨迹 | robomimic 兼容配置文件 |
+| `diffusion-policy-zarr` | Zarr v2 `data/*` + `meta/episode_ends` | Diffusion Policy 兼容配置文件 |
+
+```bash
+fsr_viewer export-training run.fsr \
+  --format lerobot-v3 \
+  --output droid-demo.zip \
+  --camera acceptance \
+  --task "Move the arm through four joint targets"
+
+# output 不以 .zip 结尾时，直接写出目标格式的原生目录。
+fsr_viewer export-training run.fsr \
+  --format diffusion-policy-zarr \
+  --output droid-diffusion-policy \
+  --no-cameras
+```
+
+训练时钟来自实测 joint-position；相机使用不晚于当前状态 tick 的最近一帧。与
+`observation[i]` 同行的 action 严格表示能够导致 `observation[i+1]` 的位置控制，最后一个
+observation 没有后继 action。稀疏 applied control 用零阶保持展开；默认
+`bootstrap-hold` 会保留带 validity 标记的中性保持值，严格模式可使用
+`--invalid-action-policy reject`。reset 必定切开 episode；缺少明确 task-terminal 语义的
+边界标为 truncated，选取范围内出现 FSR gap 时默认拒绝导出。每个产物都带
+`fastsim_export_manifest.json`；录制中没有 task、reward、success 或 terminal 语义时，
+导出器不会自行编造。
+
+纯数值导出不会发现或扫描相机记录；只选一台相机时也不会为其他相机付出成本。导出结果
+会区分源 observation 与实际输出样本：RLDS 保留 N 个 observation step，另外三种转移格式
+写出 N−1 个 sample。HTTP 导出作业只在可取消的后台 worker 中投影一次；RLDS 在 TFDS
+物化前默认执行 256 MiB 的单 episode 工作内存门禁。
+
 ## 本地服务 API
 
 Web 前端和读取服务是两个独立层。所有数据接口都要求在 `X-FSR-Viewer-Token` 中携带
@@ -211,7 +260,9 @@ Web 前端和读取服务是两个独立层。所有数据接口都要求在 `X-
 | `GET /api/v1/workspace`、`/entity-state`、`/current-values` | 基于 Manifest 的层级、有界实体状态和光标值 |
 | `GET /api/v1/joint-comparison` | 已声明轴的 applied target、实测位置和有界 LOD error |
 | `GET /api/v1/export` | 兼容的有界 JSONL/CSV 与同步 MP4 下载 |
-| `POST /api/v1/export-jobs` | 创建有界 FSR 子集、多流 JSONL/CSV Bundle 或 MP4 作业 |
+| `GET /api/v1/export-formats` | 训练格式目录、依赖状态与兼容等级 |
+| `POST /api/v1/training-preflight` | 检查对齐 step、相机、action 覆盖率和缺失语义 |
+| `POST /api/v1/export-jobs` | 创建有界 FSR 子集、Bundle、MP4 或标准训练数据作业 |
 | `GET /api/v1/export-jobs/{id}`、`{id}/download` | 查询进度或只下载原子完成的产物 |
 | `POST /api/v1/export-jobs/{id}/cancel` | 请求取消；半成品不可下载 |
 | `POST /api/v1/shutdown` | 关闭文件和回环监听端口 |

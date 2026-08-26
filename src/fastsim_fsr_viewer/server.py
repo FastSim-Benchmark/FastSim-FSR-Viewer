@@ -24,6 +24,8 @@ from .exporter import export_mp4
 from .jobs import ExportJobs, ExportRequest
 from .model import RangeQuery
 from .portable import to_json_value
+from .training.export import preflight_training_export
+from .training.registry import TrainingExportOptions, training_format_catalog
 
 _CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; "
@@ -120,23 +122,29 @@ class ViewerService:
 
     def close(self) -> None:
         current = threading.current_thread()
-        with self._state:
-            if self._closed:
-                return
-            if self._closing:
-                # An external closer waits for the serve thread. The serve thread
-                # must be allowed to leave its finally block so that join can finish.
-                if current is self._serving_thread:
+        while True:
+            with self._state:
+                if self._closed:
                     return
-                while not self._closed:
-                    self._state.wait()
-                return
-            self._closing = True
-            serving_thread = self._serving_thread or self._thread
+                if self._closing:
+                    # An external closer waits for the serve thread. The serve
+                    # thread must leave its finally block so join can finish.
+                    if current is self._serving_thread:
+                        return
+                    self._state.wait_for(lambda: self._closed or not self._closing)
+                    if self._closed:
+                        return
+                    # A prior bounded close attempt failed (for example, an export
+                    # worker exceeded its join timeout). Take ownership and retry.
+                    continue
+                self._closing = True
+                serving_thread = self._serving_thread or self._thread
+                break
 
         first_error: BaseException | None = None
-        self._server.begin_close()
+        jobs_closed = False
         try:
+            self._server.begin_close()
             if serving_thread is not None and serving_thread is not current:
                 self._server.shutdown()
             try:
@@ -146,19 +154,28 @@ class ViewerService:
                 self._server.wait_for_requests()
             except BaseException as error:
                 first_error = error
-            self._jobs.close()
             try:
-                self._document.close()
+                self._jobs.close()
+                jobs_closed = True
             except BaseException as error:
                 if first_error is None:
                     first_error = error
+            if jobs_closed:
+                try:
+                    self._document.close()
+                except BaseException as error:
+                    if first_error is None:
+                        first_error = error
             if serving_thread is not None and serving_thread is not current:
                 serving_thread.join(timeout=5.0)
                 if serving_thread.is_alive() and first_error is None:
                     first_error = RuntimeError("Viewer serve thread did not stop")
         finally:
             with self._state:
-                self._closed = True
+                # Do not claim final closure while an export worker still owns the
+                # document. A later close() call must be able to retry cleanup.
+                self._closed = jobs_closed and self._document.closed
+                self._closing = False
                 self._state.notify_all()
         if first_error is not None:
             raise first_error
@@ -323,6 +340,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 streams = payload.get("streams", [])
                 if not isinstance(streams, list) or not all(isinstance(item, str) for item in streams):
                     raise ValueError("streams must be a string array")
+                cameras = payload.get("cameras", [])
+                if not isinstance(cameras, list) or not all(isinstance(item, str) and item for item in cameras):
+                    raise ValueError("cameras must be a non-empty string array")
                 request = ExportRequest(
                     format=_string(payload, "format"),
                     streams=tuple(streams),
@@ -330,9 +350,48 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     query=_payload_range(payload),
                     limit=_payload_integer(payload, "limit", 2_000, 1),
                     fps=_payload_float(payload, "fps", 30.0, 0.000_001),
+                    cameras=tuple(cameras),
+                    dataset_name=_payload_string(payload, "dataset_name", "fastsim_dataset"),
+                    task=_optional_payload_string(payload, "task"),
+                    robot_type=_optional_payload_string(payload, "robot_type"),
+                    action_encoding=_payload_string(payload, "action_encoding", "format-default"),
+                    invalid_action_policy=_payload_string(payload, "invalid_action_policy", "bootstrap-hold"),
+                    include_cameras=_payload_boolean(payload, "include_cameras", True),
                 )
                 self._json(HTTPStatus.ACCEPTED, self.server.jobs.submit(request))
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError, ViewerLimitError) as error:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", str(error))
+            except ViewerError as error:
+                self._error(HTTPStatus.UNPROCESSABLE_ENTITY, "EXPORT_PREFLIGHT_FAILED", str(error))
+            return
+        if parsed.path == "/api/v1/training-preflight":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, Mapping):
+                    raise ValueError("preflight body must be a JSON object")
+                cameras = payload.get("cameras", [])
+                if not isinstance(cameras, list) or not all(isinstance(item, str) and item for item in cameras):
+                    raise ValueError("cameras must be a non-empty string array")
+                options = TrainingExportOptions(
+                    dataset_name=_payload_string(payload, "dataset_name", "fastsim_dataset"),
+                    cameras=tuple(cameras),
+                    task=_optional_payload_string(payload, "task"),
+                    robot_type=_optional_payload_string(payload, "robot_type"),
+                    action_encoding=_payload_string(payload, "action_encoding", "format-default"),  # type: ignore[arg-type]
+                    invalid_action_policy=_payload_string(payload, "invalid_action_policy", "bootstrap-hold"),  # type: ignore[arg-type]
+                    include_cameras=_payload_boolean(payload, "include_cameras", True),
+                )
+                self._json(
+                    HTTPStatus.OK,
+                    preflight_training_export(
+                        self.server.document,
+                        _string(payload, "format"),
+                        query=_payload_range(payload),
+                        limit=_payload_integer(payload, "limit", 2_000, 1),
+                        options=options,
+                    ),
+                )
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, ViewerError) as error:
                 self._error(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", str(error))
             return
         if parsed.path.startswith("/api/v1/export-jobs/") and parsed.path.endswith("/cancel"):
@@ -367,6 +426,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/workspace":
             self._json(HTTPStatus.OK, document.workspace_metadata())
+            return
+        if path == "/api/v1/export-formats":
+            self._json(
+                HTTPStatus.OK,
+                {"schema": "fastsim-fsr-viewer-export-formats/1", "training": training_format_catalog()},
+            )
             return
         if path == "/api/v1/entity-state":
             self._json(
@@ -487,14 +552,19 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             suffix = path.removeprefix("/api/v1/export-jobs/")
             if suffix.endswith("/download"):
                 job_id = suffix.removesuffix("/download").strip("/")
-                output, content_type = self.server.jobs.completed_file(job_id)
-                with output.open("rb") as payload:
+                response_limit = min(
+                    self.server.document.limits.max_export_bytes,
+                    self.server.document.limits.max_http_response_bytes,
+                )
+                with self.server.jobs.completed_file(job_id) as (payload, size, content_type, filename):
+                    if size > response_limit:
+                        raise ViewerLimitError("export job exceeds the configured HTTP response limit")
                     self._stream(
                         HTTPStatus.OK,
                         payload,
-                        output.stat().st_size,
+                        size,
                         content_type,
-                        extra_headers={"Content-Disposition": f'attachment; filename="{output.name}"'},
+                        extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
                     )
                 return
             self._json(HTTPStatus.OK, self.server.jobs.status(suffix))
@@ -775,6 +845,13 @@ def _optional_payload_string(payload: Mapping[str, object], key: str) -> str | N
     return value
 
 
+def _payload_string(payload: Mapping[str, object], key: str, default: str) -> str:
+    value = payload.get(key, default)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} must be a non-empty string")
+    return value
+
+
 def _payload_integer(payload: Mapping[str, object], key: str, default: int, minimum: int) -> int:
     value = payload.get(key, default)
     if type(value) is not int or value < minimum:
@@ -790,6 +867,13 @@ def _payload_float(payload: Mapping[str, object], key: str, default: float, mini
     if number < minimum or number == float("inf") or number != number:
         raise ValueError(f"{key} must be finite and at least {minimum}")
     return number
+
+
+def _payload_boolean(payload: Mapping[str, object], key: str, default: bool) -> bool:
+    value = payload.get(key, default)
+    if type(value) is not bool:
+        raise ValueError(f"{key} must be a boolean")
+    return value
 
 
 def _payload_range(payload: Mapping[str, object]) -> RangeQuery:
