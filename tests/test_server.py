@@ -58,8 +58,25 @@ def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Pa
         with request(service, "/api/v1/timeline?generation=1&start_tick=1&end_tick=2&limit=50") as response:
             timeline = json.load(response)
             assert timeline["items"]
+        with request(service, "/api/v1/timeline?start_sequence=6&end_sequence=10&limit=50") as response:
+            timeline = json.load(response)
+            assert [item["record_sequence"] for item in timeline["items"]] == [6, 7, 8, 9, 10]
+        with request(
+            service,
+            "/api/v1/timeline-overview?stream=observations.numeric&points_per_stream=2&include_gaps=false",
+        ) as response:
+            overview = json.load(response)
+            assert overview["schema"] == "fastsim-fsr-viewer-timeline-overview/1"
+            assert overview["domain"]["first_record_sequence"] == 1
+            assert overview["domain"]["last_record_sequence"] == 16
         with request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact") as response:
             assert response.headers["Content-Type"] == "image/png"
+            assert response.headers.get_all("Cache-Control") == ["private, max-age=31536000, immutable"]
+            assert response.headers["ETag"] == '"fsr-frame-10"'
+            assert response.headers["X-FSR-Record-Sequence"] == "10"
+            assert response.headers["X-FSR-Generation"] == "1"
+            assert response.headers["X-FSR-Tick"] == "2"
+            assert float(response.headers["X-FSR-Sim-Time"]) == pytest.approx(2 / 60)
             assert response.read().startswith(b"\x89PNG")
         with request(service, "/api/v1/calibration?camera=overview&generation=1&tick=2") as response:
             assert json.load(response)["calibration_digest"] == DIGEST_B

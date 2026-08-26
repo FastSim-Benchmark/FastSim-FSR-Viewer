@@ -12,7 +12,14 @@ from fastsim_fsr_viewer.document import (
     _observation_axis_label,
 )
 
-from ._fixture import DIGEST_A, DIGEST_B, focal_from_horizontal_fov, write_fixture
+from ._fixture import (
+    DIGEST_A,
+    DIGEST_B,
+    focal_from_horizontal_fov,
+    write_bulk_observation_fixture,
+    write_fixture,
+    write_gap_only_fixture,
+)
 
 
 def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
@@ -46,6 +53,80 @@ def test_timeline_is_globally_ordered_filtered_and_cursor_paginated(tmp_path: Pa
         )
         assert all(item["record_sequence"] > sequences[-1] for item in following["items"])
         assert any(item["kind"] == "gap" for item in page["items"] + following["items"])
+
+
+def test_timeline_accepts_inclusive_record_sequence_bounds(tmp_path: Path) -> None:
+    query = RangeQuery(start_record_sequence=6, end_record_sequence=10)
+    assert query.contains(1, 0, 0.0, 6)
+    assert query.contains(99, 999, None, 10)
+    assert not query.contains(1, 0, 0.0, 5)
+    assert not query.contains(1, 0, 0.0, 11)
+    with pytest.raises(ValueError, match="start_record_sequence"):
+        RangeQuery(start_record_sequence=10, end_record_sequence=6)
+
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        page = document.timeline(query=query, limit=20)
+    assert [item["record_sequence"] for item in page["items"]] == [6, 7, 8, 9, 10]
+    assert page["has_more"] is False
+
+
+def test_timeline_overview_is_bounded_but_spans_the_complete_long_recording_domain(tmp_path: Path) -> None:
+    count = 2_501
+    source = write_bulk_observation_fixture(tmp_path / "long.fsr", count=count, value_bytes=1)
+    with FSRDocument.open(source) as document:
+        overview = document.timeline_overview(
+            stream_ids=("observations.bulk",),
+            points_per_stream=31,
+            include_gaps=False,
+        )
+        assert document._replay is None  # noqa: SLF001 - overview must stay on the immutable index
+
+    assert overview["schema"] == "fastsim-fsr-viewer-timeline-overview/1"
+    assert overview["source_record_count"] == count
+    assert overview["sampled"] is True
+    assert len(overview["items"]) == 31
+    sequences = [item["record_sequence"] for item in overview["items"]]
+    assert sequences == sorted(sequences)
+    assert sequences[0] == 1 and sequences[-1] == count
+    assert overview["domain"] == {
+        "first_record_sequence": 1,
+        "last_record_sequence": count,
+        "min_sim_time_s": 0.0,
+        "max_sim_time_s": pytest.approx((count - 1) / 60),
+        "frame_count": count,
+        "simulation_duration_s": pytest.approx((count - 1) / 60),
+        "generations": [
+            {
+                "generation": 1,
+                "min_tick": 0,
+                "max_tick": count - 1,
+                "min_sim_time_s": 0.0,
+                "max_sim_time_s": pytest.approx((count - 1) / 60),
+                "offset": 0,
+                "time_offset_s": 0.0,
+            }
+        ],
+    }
+
+
+def test_timeline_overview_domain_includes_the_complete_gap_interval(tmp_path: Path) -> None:
+    with FSRDocument.open(write_gap_only_fixture(tmp_path / "gap-only.fsr")) as document:
+        domain = document.timeline_overview()["domain"]
+
+    assert domain["first_record_sequence"] == 1
+    assert domain["last_record_sequence"] == 3
+    assert domain["frame_count"] == 3
+    assert domain["generations"] == [
+        {
+            "generation": 1,
+            "min_tick": 10,
+            "max_tick": 12,
+            "min_sim_time_s": None,
+            "max_sim_time_s": None,
+            "offset": 0,
+            "time_offset_s": 0.0,
+        }
+    ]
 
 
 def test_typed_numeric_control_lifecycle_and_record_reads(tmp_path: Path) -> None:

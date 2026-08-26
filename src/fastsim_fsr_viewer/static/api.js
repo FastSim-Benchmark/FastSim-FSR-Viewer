@@ -9,7 +9,7 @@ export async function api(path, options = {}) {
   const response = await fetch(path, {
     ...options,
     headers,
-    cache: "no-store",
+    cache: options.cache || "no-store",
   });
   if (!response.ok) {
     let message = `${response.status}`;

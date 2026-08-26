@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>FastSim FSR Viewer Workbench</title>
+    <title>FastSim FSR Viewer</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/styles.css" />
     <link rel="stylesheet" href="/assets/workbench.css" />
@@ -11,42 +11,37 @@
   <body>
     <header class="topbar">
       <div class="brand">
-        <div class="mark">F</div>
-        <div>
-          <div class="eyebrow">FASTSIM · OFFLINE RECORDING</div>
-          <h1>FSR Workbench</h1>
-        </div>
+        <strong>FSR Viewer</strong>
+        <span id="file-name">Opening…</span>
+        <span id="file-size">—</span>
       </div>
       <div class="session">
-        <span id="health" class="health"><i></i>Connecting</span
-        ><span id="cursor-readout">—</span
-        ><button id="exit" class="ghost">Close</button>
+        <span id="health" class="health">Connecting</span>
+        <span id="cursor-readout">—</span>
+        <button id="exit" class="ghost" type="button">Close</button>
       </div>
     </header>
+
     <main id="app-shell" class="app-shell">
       <aside id="left-rail" class="left-rail">
-        <section class="file-card">
-          <div class="file-icon">FSR</div>
-          <div class="file-copy">
-            <strong id="file-name">Opening…</strong
-            ><span id="file-size">—</span>
-          </div>
-        </section>
-        <div class="rail-title">
-          <span>STREAMS</span><button id="select-all" class="tiny">All</button>
+        <div class="tabs" role="tablist" aria-label="Recording browser">
+          <button id="rail-tab-streams" role="tab" aria-selected="true" aria-controls="rail-pane-streams" type="button" title="Recorded data channels shown on the timeline">Data</button>
+          <button id="rail-tab-manifest" role="tab" aria-selected="false" aria-controls="rail-pane-manifest" type="button">Manifest</button>
         </div>
-        <input
-          id="stream-filter"
-          type="search"
-          placeholder="Filter tracks"
-          autocomplete="off"
-        />
-        <div id="stream-list" class="stream-list"></div>
-        <details>
-          <summary>Manifest & integrity</summary>
+        <section id="rail-pane-streams" class="tab-pane rail-pane" role="tabpanel" aria-labelledby="rail-tab-streams">
+          <div class="rail-tools">
+            <input id="stream-filter" type="search" placeholder="Filter data" aria-label="Filter recorded data" autocomplete="off" />
+            <button id="select-all" class="tiny" type="button">All</button>
+            <button id="select-none" class="tiny ghost" type="button">None</button>
+            <button class="tiny ghost help" type="button" title="Checked channels appear on Timeline and Curves. Hiding a channel never changes the FSR file.">?</button>
+          </div>
+          <div id="stream-list" class="stream-list"></div>
+        </section>
+        <section id="rail-pane-manifest" class="tab-pane rail-pane" role="tabpanel" aria-labelledby="rail-tab-manifest" hidden>
           <pre id="manifest"></pre>
-        </details>
+        </section>
       </aside>
+
       <button
         id="rail-splitter"
         class="splitter splitter-vertical"
@@ -59,82 +54,44 @@
         aria-valuemax="440"
         aria-valuenow="270"
       ></button>
+
       <section id="workbench" class="workbench">
-        <details class="session-info">
-          <summary>
-            Session info · <span id="metric-integrity">—</span> ·
-            <span id="metric-records">—</span> records ·
-            <span id="metric-cameras">—</span> cameras ·
-            <span id="selection-readout">All</span>
-          </summary>
-          <div class="metrics">
-            <article>
-              <span>Integrity</span><strong id="session-integrity">—</strong>
-            </article>
-            <article>
-              <span>Records</span><strong id="session-records">—</strong>
-            </article>
-            <article>
-              <span>Cameras</span><strong id="session-cameras">—</strong>
-            </article>
-          </div>
-        </details>
+        <div class="status-strip" aria-label="Recording summary">
+          <span id="metric-integrity">—</span>
+          <span><strong id="metric-records">—</strong> records</span>
+          <span><strong id="metric-cameras">—</strong> cameras</span>
+          <span id="selection-readout">All</span>
+        </div>
+
         <div id="workspace-grid" class="workspace-grid">
           <div id="viewport-stack" class="viewport-stack">
-            <article class="panel camera-panel">
-              <div class="panel-head">
-                <div>
-                  <span class="eyebrow">SYNCHRONIZED VIEWPORTS</span>
-                  <h2>Camera workspace</h2>
-                </div>
-                <div class="camera-actions">
-                  <button id="camera-all" class="tiny">All</button
-                  ><button id="camera-single" class="tiny ghost">Single</button
-                  ><select
-                    id="camera-picker"
-                    multiple
-                    aria-label="Visible cameras"
-                  ></select>
-                </div>
+            <div class="tabs workspace-tabs" role="tablist" aria-label="Workspace view">
+              <button id="view-tab-cameras" role="tab" aria-selected="true" aria-controls="camera-panel" type="button">Cameras</button>
+              <button id="view-tab-curves" role="tab" aria-selected="false" aria-controls="curve-panel" type="button">Curves</button>
+            </div>
+
+            <article id="camera-panel" class="panel tab-pane view-pane" role="tabpanel" aria-labelledby="view-tab-cameras">
+              <div class="panel-tools camera-actions">
+                <button id="camera-all" class="tiny" type="button">All</button>
+                <button id="camera-single" class="tiny ghost" type="button">Single</button>
+                <select id="camera-picker" multiple aria-label="Visible cameras"></select>
               </div>
               <div id="camera-grid" class="camera-grid">
-                <div class="empty">No RGB cameras in this FSR.</div>
+                <div class="empty">No RGB cameras.</div>
               </div>
             </article>
-            <button
-              id="camera-splitter"
-              class="splitter splitter-horizontal"
-              type="button"
-              role="separator"
-              aria-label="Resize camera workspace"
-              aria-orientation="horizontal"
-              aria-controls="camera-grid curve-canvas"
-              aria-valuemin="250"
-              aria-valuenow="320"
-            ></button>
-            <article class="panel curve-panel">
-              <div class="panel-head">
-                <div>
-                  <span class="eyebrow">NUMERIC TELEMETRY</span>
-                  <h2>Linked curves</h2>
-                </div>
-                <div class="curve-actions">
-                  <select
-                    id="curve-picker"
-                    multiple
-                    aria-label="Visible numeric channels"
-                  ></select
-                  ><button id="curve-fit" class="tiny">Fit</button>
-                </div>
+
+            <article id="curve-panel" class="panel tab-pane view-pane" role="tabpanel" aria-labelledby="view-tab-curves" hidden>
+              <div class="panel-tools curve-actions">
+                <select id="curve-picker" multiple aria-label="Visible numeric channels"></select>
+                <button id="curve-fit" class="tiny" type="button">Fit</button>
               </div>
-              <canvas
-                id="curve-canvas"
-                height="180"
-                aria-label="Numeric curves"
-              ></canvas>
+              <canvas id="curve-canvas" height="180" aria-label="Numeric curves"></canvas>
+              <div id="curve-tooltip" class="curve-tooltip" role="status" hidden></div>
               <div id="curve-legend" class="legend"></div>
             </article>
           </div>
+
           <button
             id="inspector-splitter"
             class="splitter splitter-vertical"
@@ -142,26 +99,28 @@
             role="separator"
             aria-label="Resize scene inspector"
             aria-orientation="vertical"
-            aria-controls="camera-grid scene-panel"
+            aria-controls="viewport-stack scene-panel"
             aria-valuemin="280"
             aria-valuenow="360"
           ></button>
+
           <aside id="scene-panel" class="panel scene-panel">
-            <div class="panel-head">
-              <div>
-                <span class="eyebrow">SCENE INSPECTOR</span>
-                <h2>Hierarchy</h2>
-              </div>
+            <div class="tabs" role="tablist" aria-label="Scene inspector">
+              <button id="inspect-tab-scene" role="tab" aria-selected="true" aria-controls="inspect-pane-scene" type="button">Scene</button>
+              <button id="inspect-tab-state" role="tab" aria-selected="false" aria-controls="inspect-pane-state" type="button">State</button>
             </div>
-            <div id="hierarchy" class="hierarchy"></div>
-            <div class="state-head">
-              <span>FRAME STATE</span><span id="state-clock">—</span>
-            </div>
-            <pre id="entity-state">Select an entity.</pre>
+            <section id="inspect-pane-scene" class="tab-pane inspect-pane" role="tabpanel" aria-labelledby="inspect-tab-scene">
+              <div id="hierarchy" class="hierarchy"></div>
+            </section>
+            <section id="inspect-pane-state" class="tab-pane inspect-pane state-pane" role="tabpanel" aria-labelledby="inspect-tab-state" hidden>
+              <div id="state-clock" class="state-clock">—</div>
+              <pre id="entity-state">Select an entity.</pre>
+            </section>
           </aside>
         </div>
       </section>
     </main>
+
     <button
       id="timeline-splitter"
       class="splitter splitter-horizontal timeline-splitter"
@@ -173,68 +132,116 @@
       aria-valuemin="220"
       aria-valuenow="315"
     ></button>
+
     <section id="timeline-dock" class="timeline-dock">
       <div class="transport">
-        <button id="jump-in" class="icon" title="Jump to In">|◀</button
-        ><button id="prev-frame" class="icon" title="Previous frame">◀</button
-        ><button id="play" class="play">▶</button
-        ><button id="next-frame" class="icon" title="Next frame">▶</button
-        ><button id="jump-out" class="icon" title="Jump to Out">▶|</button
-        ><select id="play-mode" aria-label="Playback range">
-          <option value="all">Full recording</option>
-          <option value="selection">Selection once</option>
-          <option value="loop">Selection loop</option></select
-        ><label
-          >Speed
-          <select id="play-rate">
-            <option value="0.25">¼×</option>
-            <option value="1" selected>1×</option>
-            <option value="2">2×</option>
-            <option value="4">4×</option>
-          </select></label
-        >
+        <button id="jump-in" class="icon" type="button" title="Jump to In">|◀</button>
+        <button id="prev-frame" class="icon" type="button" title="Previous frame">◀</button>
+        <button id="play" class="play" type="button" aria-label="Play">▶</button>
+        <button id="play-selection" class="tiny" type="button" title="Play from In to Out">Play range</button>
+        <button id="next-frame" class="icon" type="button" title="Next frame">▶</button>
+        <button id="jump-out" class="icon" type="button" title="Jump to Out">▶|</button>
+        <select id="play-mode" aria-label="Playback range">
+          <option value="all">Full</option>
+          <option value="selection">Selection</option>
+          <option value="loop">Loop</option>
+        </select>
+        <select id="play-rate" aria-label="Playback speed">
+          <option value="0.25">¼×</option>
+          <option value="1" selected>1×</option>
+          <option value="2">2×</option>
+          <option value="4">4×</option>
+        </select>
       </div>
+
       <div class="timeline-toolbar">
-        <span id="timeline-status">Loading tracks…</span>
+        <span id="timeline-status">Loading…</span>
         <div id="track-groups" aria-label="Track groups"></div>
         <div>
-          <button id="snap" class="tiny active">Snap: events</button
-          ><button id="select-range" class="tiny">Select all</button
-          ><button id="clear-range" class="tiny ghost">Clear In/Out</button
-          ><button id="zoom-out" class="tiny ghost">−</button
-          ><button id="zoom-in" class="tiny ghost">+</button>
+          <select id="axis-mode" aria-label="Timeline scale">
+            <option value="sim_time">Sim time</option>
+            <option value="frame_id">Frame ID</option>
+          </select>
+          <button id="set-in" class="tiny" type="button" title="Set In at the red playhead (I)">Set In</button>
+          <button id="set-out" class="tiny" type="button" title="Set Out at the red playhead (O)">Set Out</button>
+          <button id="select-range" class="tiny ghost" type="button" title="Select the complete recording">Full range</button>
+          <button id="clear-range" class="tiny ghost" type="button" title="Clear In and Out">Clear range</button>
+          <button id="zoom-fit" class="tiny ghost" type="button">Fit</button>
+          <button id="zoom-out" class="tiny ghost" type="button" aria-label="Zoom out">−</button>
+          <input id="timeline-zoom" type="range" min="1" max="128" step="0.25" value="1" aria-label="Timeline zoom" />
+          <button id="zoom-in" class="tiny ghost" type="button" aria-label="Zoom in">+</button>
         </div>
       </div>
+
       <div id="timeline-wrap" class="timeline-wrap">
-        <div
-          id="track-header-scroll"
-          class="track-header-scroll"
-          aria-label="Timeline track headers"
-          tabindex="0"
-        ><div id="track-headers" class="track-headers"></div></div>
+        <div id="track-header-scroll" class="track-header-scroll" aria-label="Timeline track headers" tabindex="0">
+          <div class="track-ruler">Track</div>
+          <div id="track-headers" class="track-headers"></div>
+        </div>
         <div id="timeline-scroll" class="timeline-scroll" tabindex="0">
-          <canvas
-            id="timeline"
-            height="210"
-            aria-label="Editable recording timeline"
-          ></canvas>
+          <canvas id="timeline-ruler" height="25" aria-label="Timeline scale"></canvas>
+          <div id="timeline-stage" class="timeline-stage">
+            <canvas id="timeline" height="210" aria-label="Recording timeline tracks"></canvas>
+            <canvas id="timeline-overlay" height="210" aria-label="Editable timeline playhead and range"></canvas>
+            <div id="timeline-playhead" class="timeline-playhead" aria-hidden="true"></div>
+          </div>
         </div>
       </div>
+
       <div class="timeline-footer">
-        <span id="in-out-readout">In — · Out —</span
-        ><span
-          >Drag empty space to create a selection · drag handles to trim · mouse
-          wheel zoom · shift-drag pan</span
-        >
-        <div>
-          <button id="export-json" class="tiny ghost">JSONL</button
-          ><button id="export-csv" class="tiny ghost">CSV</button
-          ><button id="export-fsr" class="tiny ghost">FSR</button
-          ><button id="export-bundle" class="tiny ghost">Bundle</button
-          ><button id="export-mp4" class="tiny ghost">MP4</button>
-        </div>
+        <span id="in-out-readout">In — · Out —</span>
+        <button id="export-open" class="tiny primary" type="button">Export</button>
       </div>
     </section>
+
+    <dialog id="export-dialog" aria-labelledby="export-title">
+      <form id="export-form" class="export-form" method="dialog">
+        <header>
+          <h2 id="export-title">Export</h2>
+          <button id="export-close" class="ghost" type="button" aria-label="Close export dialog">×</button>
+        </header>
+
+        <div class="export-grid">
+          <label>Format
+            <select id="export-format">
+              <option value="fsr">FSR subset</option>
+              <option value="bundle">JSONL + CSV bundle</option>
+              <option value="jsonl">JSONL</option>
+              <option value="csv">CSV</option>
+              <option value="mp4">MP4</option>
+            </select>
+          </label>
+          <label>Range
+            <select id="export-range">
+              <option value="all">Full recording</option>
+              <option value="selection">Timeline selection</option>
+            </select>
+          </label>
+          <label>Record limit
+            <input id="export-limit" type="number" min="1" max="100000" value="2000" inputmode="numeric" />
+          </label>
+          <label id="export-single-field">Stream
+            <select id="export-stream"></select>
+          </label>
+          <label id="export-multi-field" class="export-wide">Streams
+            <select id="export-streams" multiple></select>
+          </label>
+          <label id="export-camera-field">Camera
+            <select id="export-camera"></select>
+          </label>
+          <label id="export-fps-field">Frame rate
+            <input id="export-fps" type="number" min="1" max="240" step="1" value="30" inputmode="decimal" />
+          </label>
+        </div>
+
+        <p id="export-note" role="status"></p>
+        <footer>
+          <button id="export-cancel" class="ghost" type="button">Cancel</button>
+          <button id="export-submit" class="primary" type="submit">Export</button>
+        </footer>
+      </form>
+    </dialog>
+
     <div id="toast" role="status" aria-live="polite"></div>
     <script type="module" src="/assets/app.js"></script>
   </body>

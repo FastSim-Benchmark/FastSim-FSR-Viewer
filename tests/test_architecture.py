@@ -50,14 +50,84 @@ def test_workbench_splitters_have_live_aria_targets_and_persistent_layout_contra
     app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
     for splitter, target in {
         "rail-splitter": "left-rail workbench",
-        "inspector-splitter": "camera-grid scene-panel",
-        "camera-splitter": "camera-grid curve-canvas",
+        "inspector-splitter": "viewport-stack scene-panel",
         "timeline-splitter": "workbench timeline-dock",
     }.items():
         assert f'id="{splitter}"' in page
         assert f'aria-controls="{target}"' in page
         for target_id in target.split():
             assert f'id="{target_id}"' in page
+    assert 'id="camera-splitter"' not in page
     assert "fastsim-fsr-viewer.layout.v1" in app
     assert "installTimelineScrollSync" in app
     assert "A → B → A" in app
+
+
+def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> None:
+    root = Path(__file__).parents[1]
+    page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
+    app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
+    ids = {
+        "rail-tab-streams",
+        "rail-pane-streams",
+        "stream-filter",
+        "select-all",
+        "select-none",
+        "stream-list",
+        "axis-mode",
+        "timeline-dock",
+        "jump-in",
+        "prev-frame",
+        "play",
+        "play-selection",
+        "next-frame",
+        "jump-out",
+        "play-mode",
+        "play-rate",
+        "timeline-status",
+        "track-groups",
+        "set-in",
+        "set-out",
+        "select-range",
+        "clear-range",
+        "zoom-fit",
+        "zoom-out",
+        "timeline-zoom",
+        "zoom-in",
+        "timeline-wrap",
+        "track-header-scroll",
+        "track-headers",
+        "timeline-scroll",
+        "timeline-ruler",
+        "timeline-stage",
+        "timeline",
+        "timeline-overlay",
+        "in-out-readout",
+        "export-open",
+        "export-dialog",
+        "export-form",
+        "export-format",
+        "export-range",
+        "export-limit",
+        "export-stream",
+        "export-streams",
+        "export-camera",
+        "export-fps",
+        "export-cancel",
+        "export-submit",
+    }
+    for element_id in ids:
+        assert f'id="{element_id}"' in page
+    assert ">Data</button>" in page
+    assert '<option value="sim_time">' in page
+    assert '<option value="frame_id">' in page
+    assert '<option value="selection">' in page
+    for interactive_id in {
+        "stream-filter",
+        "axis-mode",
+        "play-selection",
+        "export-open",
+        "export-dialog",
+        "export-form",
+    }:
+        assert f'$("{interactive_id}")' in app

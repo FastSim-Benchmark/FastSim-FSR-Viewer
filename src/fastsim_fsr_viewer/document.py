@@ -88,6 +88,7 @@ class FSRDocument:
         self._input_identity = input_identity
         self._streams = reader.streams
         self._replay: ReplayReader | None = None
+        self._clock_domain_cache: dict[str, Any] | None = None
         self._index_lock = threading.RLock()
         self._typed_lock = threading.RLock()
         self._state = threading.Condition()
@@ -439,6 +440,167 @@ class FSRDocument:
         }
 
     @_leased
+    def timeline_overview(
+        self,
+        *,
+        stream_ids: Sequence[str] | None = None,
+        kinds: Sequence[str] | None = None,
+        query: RangeQuery | None = None,
+        points_per_stream: int = 512,
+        include_gaps: bool = True,
+    ) -> dict[str, Any]:
+        """Return a bounded, index-only overview that still spans long recordings.
+
+        Sampling affects this visual overview only. Record reads and every export use
+        the untouched FSR index and typed payloads.
+        """
+
+        self._require_open()
+        if (
+            type(points_per_stream) is not int
+            or points_per_stream < 2
+            or points_per_stream > self._limits.max_page_records
+        ):
+            raise ViewerLimitError(f"points_per_stream must be in [2,{self._limits.max_page_records}]")
+        effective_query = query or RangeQuery()
+        selected = self._select_streams(stream_ids, kinds)
+        if not selected:
+            return {
+                "schema": "fastsim-fsr-viewer-timeline-overview/1",
+                "items": [],
+                "source_record_count": 0,
+                "sampled": False,
+                "domain": self._clock_domain(),
+            }
+        budget = max(2, min(points_per_stream, self._limits.max_timeline_points // len(selected)))
+        sampled_refs: list[RecordRef] = []
+        source_count = 0
+        with self._index_lock:
+            for stream_id in selected:
+                refs = self._reader.records(stream_id)
+                matching: Sequence[RecordRef]
+                if effective_query == RangeQuery():
+                    matching = refs
+                else:
+                    matching = tuple(self._iter_matching_refs(refs, effective_query))
+                source_count += len(matching)
+                sampled_refs.extend(_evenly_sample_refs(matching, budget))
+            if include_gaps:
+                selected_set = set(selected)
+                gaps = tuple(
+                    ref
+                    for ref in self._iter_matching_refs(self._reader.gaps(), effective_query)
+                    if ref.stream_id in selected_set
+                )
+                source_count += len(gaps)
+                gap_budget = max(0, self._limits.max_timeline_points - len(sampled_refs))
+                sampled_refs.extend(_evenly_sample_refs(gaps, gap_budget))
+            sampled_refs.sort(key=lambda ref: ref.record_sequence)
+            if len(sampled_refs) > self._limits.max_timeline_points:
+                sampled_refs = _evenly_sample_refs(sampled_refs, self._limits.max_timeline_points)
+            values = [self._timeline_json(ref) for ref in sampled_refs]
+        return {
+            "schema": "fastsim-fsr-viewer-timeline-overview/1",
+            "items": values,
+            "source_record_count": source_count,
+            "sampled": source_count > len(values),
+            "domain": self._clock_domain(),
+        }
+
+    def _clock_domain(self) -> dict[str, Any]:
+        with self._index_lock:
+            if self._clock_domain_cache is not None:
+                return self._clock_domain_cache
+            records = tuple(self._reader.records())
+            gaps = tuple(self._reader.read_gap(ref) for ref in self._reader.gaps())
+            generation_domains: dict[int, dict[str, int | float | None]] = {}
+            min_sim_time: float | None = None
+            max_sim_time: float | None = None
+
+            def include_clock(
+                generation: int,
+                min_tick: int,
+                max_tick: int,
+                min_time: float | None,
+                max_time: float | None,
+            ) -> None:
+                domain = generation_domains.setdefault(
+                    generation,
+                    {
+                        "generation": generation,
+                        "min_tick": min_tick,
+                        "max_tick": max_tick,
+                        "min_sim_time_s": min_time,
+                        "max_sim_time_s": max_time,
+                    },
+                )
+                domain["min_tick"] = min(cast(int, domain["min_tick"]), min_tick)
+                domain["max_tick"] = max(cast(int, domain["max_tick"]), max_tick)
+                if min_time is not None:
+                    generation_min_time = domain["min_sim_time_s"]
+                    domain["min_sim_time_s"] = (
+                        min_time if generation_min_time is None else min(float(generation_min_time), min_time)
+                    )
+                if max_time is not None:
+                    generation_max_time = domain["max_sim_time_s"]
+                    domain["max_sim_time_s"] = (
+                        max_time if generation_max_time is None else max(float(generation_max_time), max_time)
+                    )
+
+            for ref in records:
+                include_clock(
+                    ref.generation,
+                    ref.tick,
+                    ref.tick,
+                    ref.sim_time_s,
+                    ref.sim_time_s,
+                )
+                if ref.sim_time_s is not None:
+                    min_sim_time = ref.sim_time_s if min_sim_time is None else min(min_sim_time, ref.sim_time_s)
+                    max_sim_time = ref.sim_time_s if max_sim_time is None else max(max_sim_time, ref.sim_time_s)
+            for gap in gaps:
+                include_clock(
+                    gap.generation,
+                    gap.first_tick,
+                    gap.last_tick,
+                    None,
+                    None,
+                )
+            offset = 0
+            time_offset = 0.0
+            generations: list[dict[str, int | float | None]] = []
+            for generation in sorted(generation_domains):
+                domain = generation_domains[generation]
+                domain["offset"] = offset
+                domain["time_offset_s"] = time_offset
+                generations.append(domain)
+                offset += cast(int, domain["max_tick"]) - cast(int, domain["min_tick"]) + 1
+                if domain["min_sim_time_s"] is not None and domain["max_sim_time_s"] is not None:
+                    time_offset += float(domain["max_sim_time_s"]) - float(domain["min_sim_time_s"])
+            self._clock_domain_cache = {
+                "first_record_sequence": min(
+                    (
+                        *(ref.record_sequence for ref in records),
+                        *(gap.first_record_sequence for gap in gaps),
+                    ),
+                    default=None,
+                ),
+                "last_record_sequence": max(
+                    (
+                        *(ref.record_sequence for ref in records),
+                        *(gap.last_record_sequence for gap in gaps),
+                    ),
+                    default=None,
+                ),
+                "min_sim_time_s": min_sim_time,
+                "max_sim_time_s": max_sim_time,
+                "frame_count": offset,
+                "simulation_duration_s": time_offset,
+                "generations": generations,
+            }
+            return self._clock_domain_cache
+
+    @_leased
     def record(self, stream_id: str, record_sequence: int, *, include_binary: bool = False) -> dict[str, Any]:
         self._require_open()
         ref = self._find_ref(stream_id, record_sequence)
@@ -634,6 +796,7 @@ class FSRDocument:
         tick: int | None = None,
         sim_time_s: float | None = None,
         mode: str = "at_or_before",
+        compression_level: int = 1,
     ) -> tuple[bytes, dict[str, Any]]:
         stream_id = self._camera_stream(camera, "rgb").stream_id
         with self._typed_lock:
@@ -655,6 +818,7 @@ class FSRDocument:
             frame.height,
             frame.pixels_rgb24,
             max_pixels=self._limits.max_image_pixels,
+            compression_level=compression_level,
         )
         return png, self._offline_json(record, include_binary=False)
 
@@ -1268,8 +1432,10 @@ def _extract_field(value: object, path: str) -> object:
 
 def _first_candidate(refs: Sequence[RecordRef], query: RangeQuery) -> int:
     index = 0
+    if query.start_record_sequence is not None:
+        index = _lower_bound_sequence(refs, query.start_record_sequence)
     if query.after_record_sequence is not None:
-        index = _lower_bound_sequence(refs, query.after_record_sequence + 1)
+        index = max(index, _lower_bound_sequence(refs, query.after_record_sequence + 1))
     if query.generation is not None:
         index = max(index, _lower_bound_clock(refs, query.generation, query.start_tick, query.start_sim_time_s))
     return index
@@ -1328,6 +1494,8 @@ def _last_at_or_before(refs: Sequence[RecordRef], generation: int, tick: int) ->
 
 
 def _past_query(ref: RecordRef, query: RangeQuery) -> bool:
+    if query.end_record_sequence is not None and ref.record_sequence > query.end_record_sequence:
+        return True
     if query.generation is not None and ref.generation > query.generation:
         return True
     if query.generation is not None and ref.generation == query.generation:
@@ -1336,6 +1504,17 @@ def _past_query(ref: RecordRef, query: RangeQuery) -> bool:
         if query.end_sim_time_s is not None and ref.sim_time_s is not None and ref.sim_time_s > query.end_sim_time_s:
             return True
     return False
+
+
+def _evenly_sample_refs(refs: Sequence[RecordRef], maximum: int) -> list[RecordRef]:
+    if maximum <= 0 or not refs:
+        return []
+    if len(refs) <= maximum:
+        return list(refs)
+    if maximum == 1:
+        return [refs[0]]
+    indices = {round(position * (len(refs) - 1) / (maximum - 1)) for position in range(maximum)}
+    return [refs[index] for index in sorted(indices)]
 
 
 def _decimate_samples(samples: list[dict[str, Any]], pixels: int) -> list[dict[str, Any]]:

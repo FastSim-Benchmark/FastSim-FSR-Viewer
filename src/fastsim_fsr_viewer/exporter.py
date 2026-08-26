@@ -121,6 +121,7 @@ def export_png(
         tick=tick,
         sim_time_s=sim_time_s,
         mode=mode,
+        compression_level=6,
     )
     with _AtomicOutput(
         Path(output),

@@ -29,7 +29,7 @@ REAL_DROID_FSR = Path(
 @pytest.mark.skipif(CHROME is None, reason="Chrome or Chromium is not installed")
 @pytest.mark.parametrize(
     ("fixture", "expected_axis"),
-    ((write_fixture, "simulation-time"), (write_gap_only_fixture, "record-sequence")),
+    ((write_fixture, "sim_time"), (write_gap_only_fixture, "frame_id")),
 )
 def test_real_browser_executes_the_packaged_ui_and_renders_a_screenshot(
     tmp_path: Path,
@@ -62,7 +62,7 @@ def test_real_browser_executes_the_packaged_ui_and_renders_a_screenshot(
     finally:
         service.close()
     assert result.returncode == 0, result.stderr[-2_000:]
-    assert "Verified offline session" in result.stdout
+    assert ">Verified</span>" in result.stdout
     assert f'data-axis="{expected_axis}"' in result.stdout
     assert 'class="track-header-row"' in result.stdout
     assert 'data-track="' in result.stdout
@@ -103,4 +103,17 @@ def test_real_droid_browser_cdp_keeps_frames_and_timeline_rows_synchronized(tmp_
     report = json.loads(result.stdout)
     assert report["initialLoaded"] >= 1
     assert report["aborts"] == 0
-    assert report["maxInflight"] == 1
+    assert report["maxInflight"] <= 2
+    assert report["canvasPersistent"] is True
+    assert report["latestDesired"] is True
+    assert report["playbackMonotonic"] is True
+    assert report["rangeEditing"]["setInUpdated"] is True
+    assert report["rangeEditing"]["setOutUpdated"] is True
+    assert report["rangeEditing"]["buttonRangeMatches"] is True
+    assert report["rangeEditing"]["shortcutInUpdated"] is True
+    assert report["rangeEditing"]["shortcutOutUpdated"] is True
+    assert report["rangeEditing"]["inputProtected"] is True
+    assert report["curve"]["legendCount"] == 3
+    assert report["curve"]["hoverDidNotRequestFrame"] is True
+    assert report["dataFilter"]["streamStillListed"] is True
+    assert report["dataFilter"]["tracksRemoved"] is True

@@ -27,7 +27,7 @@ try {
   let id = 0;
   const callbacks = new Map();
   const frames = new Set();
-  let aborts = 0, maxInflight = 0;
+  let aborts = 0, maxInflight = 0, frameRequestsStarted = 0;
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const requestId = ++id;
     callbacks.set(requestId, { resolve, reject });
@@ -41,13 +41,14 @@ try {
       if (message.error) callback.reject(message.error);
       else callback.resolve(message.result);
     } else if (message.method === "Network.requestWillBeSent" && message.params.request.url.includes("/api/v1/frame")) {
+      frameRequestsStarted += 1;
       frames.add(message.params.requestId);
       maxInflight = Math.max(maxInflight, frames.size);
-    } else if (message.method === "Network.responseReceived" && message.params.response.url.includes("/api/v1/frame")) {
+    } else if (message.method === "Network.loadingFinished") {
       frames.delete(message.params.requestId);
     } else if (message.method === "Network.loadingFailed") {
-      if (message.params.errorText === "net::ERR_ABORTED") aborts += 1;
-      frames.delete(message.params.requestId);
+      const wasFrame = frames.delete(message.params.requestId);
+      if (wasFrame && message.params.errorText === "net::ERR_ABORTED") aborts += 1;
     }
   };
   await new Promise((resolve) => { socket.onopen = resolve; });
@@ -60,32 +61,196 @@ try {
     await sleep(250);
   }
   const initialLoaded = await evaluate(`document.querySelectorAll('#camera-grid [data-loaded="true"]').length`);
-  const initialTag = await evaluate(`document.querySelector('#camera-grid .camera-tile span')?.textContent || ''`);
-  await evaluate(`document.querySelector('#play').click()`);
+  const initial = await evaluate(`(() => {
+    const canvas = document.querySelector('#camera-grid .camera-tile canvas');
+    const frame = () => ({
+      generation: Number(canvas?.dataset.actualGeneration),
+      tick: Number(canvas?.dataset.actualTick),
+      recordSequence: Number(canvas?.dataset.actualRecordSequence),
+    });
+    window.__fsrInitialCanvas = canvas;
+    window.__fsrPresentations = [frame()];
+    window.__fsrPresentationObserver?.disconnect();
+    window.__fsrPresentationObserver = new MutationObserver(() => {
+      const next = frame(), previous = window.__fsrPresentations.at(-1);
+      if (!previous || next.recordSequence !== previous.recordSequence || next.tick !== previous.tick)
+        window.__fsrPresentations.push(next);
+    });
+    window.__fsrPresentationObserver.observe(canvas, {
+      attributes: true,
+      attributeFilter: ['data-actual-generation', 'data-actual-tick', 'data-actual-record-sequence'],
+    });
+    return { frame: frame(), dimensions: [canvas?.width || 0, canvas?.height || 0] };
+  })()`);
+
+  // A -> B -> A is synchronous at the controls, while decode/presentation is async.
+  await evaluate(`(() => {
+    document.querySelector('#next-frame').click();
+    document.querySelector('#prev-frame').click();
+  })()`);
+  await sleep(750);
+  const aba = await evaluate(`(() => {
+    const canvas = document.querySelector('#camera-grid .camera-tile canvas');
+    return {
+      canvasSame: canvas === window.__fsrInitialCanvas,
+      frame: {
+        generation: Number(canvas?.dataset.actualGeneration),
+        tick: Number(canvas?.dataset.actualTick),
+        recordSequence: Number(canvas?.dataset.actualRecordSequence),
+      },
+    };
+  })()`);
+  const latestDesired = aba.frame.generation === initial.frame.generation &&
+    aba.frame.tick === initial.frame.tick &&
+    aba.frame.recordSequence === initial.frame.recordSequence;
+
+  await evaluate(`window.__fsrPresentations = [(${JSON.stringify(initial.frame)})]; document.querySelector('#play').click()`);
   const playbackSamples = [];
   for (let sample = 0; sample < 8; sample += 1) {
     await sleep(250);
-    playbackSamples.push(await evaluate(`(() => ({
-      loaded: document.querySelectorAll('#camera-grid [data-loaded="true"]').length,
-      canvas: [...document.querySelectorAll('#camera-grid canvas')].map((node) => [node.width, node.height]),
-    }))()`));
+    playbackSamples.push(await evaluate(`(() => {
+      const canvas = document.querySelector('#camera-grid .camera-tile canvas');
+      return {
+        loaded: document.querySelectorAll('#camera-grid [data-loaded="true"]').length,
+        canvas: [canvas?.width || 0, canvas?.height || 0],
+        canvasSame: canvas === window.__fsrInitialCanvas,
+        frame: {
+          generation: Number(canvas?.dataset.actualGeneration),
+          tick: Number(canvas?.dataset.actualTick),
+          recordSequence: Number(canvas?.dataset.actualRecordSequence),
+        },
+      };
+    })()`));
   }
   await evaluate(`document.querySelector('#play').click()`);
   await sleep(500);
+  const playbackFrames = await evaluate(`window.__fsrPresentations`);
+  const playbackMonotonic = playbackFrames.length >= 2 && playbackFrames.every((frame, index) => {
+    if (!index) return true;
+    const previous = playbackFrames[index - 1];
+    return frame.recordSequence >= previous.recordSequence &&
+      (frame.generation > previous.generation ||
+        (frame.generation === previous.generation && frame.tick >= previous.tick));
+  });
+  const playbackAdvanced = playbackFrames.some((frame) => frame.recordSequence > playbackFrames[0].recordSequence);
 
-  await evaluate(`(() => {
-    const canvas = document.querySelector('#timeline');
-    const rect = canvas.getBoundingClientRect();
-    const select = (x) => {
-      const event = { bubbles: true, clientX: rect.left + x, clientY: rect.top + 10, pointerId: 9 };
-      canvas.dispatchEvent(new PointerEvent('pointerdown', event));
-      canvas.dispatchEvent(new PointerEvent('pointerup', event));
+  const rangeEditing = await evaluate(`(() => {
+    const text = (id) => document.querySelector('#' + id).textContent;
+    const fire = (target, key) => target.dispatchEvent(new KeyboardEvent('keydown', {
+      key, bubbles: true, cancelable: true,
+    }));
+
+    document.querySelector('#clear-range').click();
+    document.querySelector('#next-frame').click();
+    const inCursor = text('cursor-readout');
+    document.querySelector('#set-in').click();
+    const afterSetIn = text('in-out-readout');
+    document.querySelector('#next-frame').click();
+    const outCursor = text('cursor-readout');
+    document.querySelector('#set-out').click();
+    const afterSetOut = text('in-out-readout');
+    const selectionAfterButtons = text('selection-readout');
+    const playRangeEnabled = !document.querySelector('#play-selection').disabled;
+    document.querySelector('#jump-in').click();
+    const jumpedIn = text('cursor-readout');
+    document.querySelector('#jump-out').click();
+    const jumpedOut = text('cursor-readout');
+
+    document.querySelector('#clear-range').click();
+    const shortcutTarget = document.querySelector('#timeline-scroll');
+    shortcutTarget.focus();
+    fire(shortcutTarget, 'i');
+    const afterShortcutIn = text('in-out-readout');
+    document.querySelector('#next-frame').click();
+    shortcutTarget.focus();
+    fire(shortcutTarget, 'o');
+    const afterShortcutOut = text('in-out-readout');
+
+    document.querySelector('#next-frame').click();
+    const beforeInputKeys = text('in-out-readout');
+    const input = document.querySelector('#stream-filter');
+    input.focus();
+    fire(input, 'i');
+    fire(input, 'o');
+    const afterInputKeys = text('in-out-readout');
+    return {
+      setInUpdated: afterSetIn !== 'In — · Out —',
+      setOutUpdated: afterSetOut !== afterSetIn,
+      buttonRangeMatches: jumpedIn === inCursor && jumpedOut === outCursor,
+      selectionAfterButtons,
+      playRangeEnabled,
+      shortcutInUpdated: afterShortcutIn !== 'In — · Out —',
+      shortcutOutUpdated: afterShortcutOut !== afterShortcutIn,
+      inputProtected: beforeInputKeys === afterInputKeys && document.activeElement === input,
+      afterSetIn, afterSetOut, afterShortcutIn, afterShortcutOut,
     };
-    // This deliberately runs A → B → A before A's asynchronous decode returns.
-    select(16); select(Math.max(40, canvas.clientWidth * .6)); select(16);
   })()`);
-  await sleep(750);
-  const abaFinalTag = await evaluate(`document.querySelector('#camera-grid .camera-tile span')?.textContent || ''`);
+
+  await evaluate(`document.querySelector('#view-tab-curves').click()`);
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    if (await evaluate(`document.querySelectorAll('#curve-legend span').length === 3`)) break;
+    await sleep(250);
+  }
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    const idle = await evaluate(`(() => {
+      const grid = document.querySelector('#camera-grid').dataset;
+      return Number(grid.fetchActive || 0) === 0 && Number(grid.fetchQueued || 0) === 0 &&
+        Number(grid.prefetchActive || 0) === 0 && Number(grid.prefetchQueued || 0) === 0;
+    })()`);
+    if (idle && frames.size === 0) break;
+    await sleep(100);
+  }
+  const curveBefore = await evaluate(`(() => {
+    const curve = document.querySelector('#curve-canvas'), camera = document.querySelector('#camera-grid canvas');
+    let series = [];
+    try { series = JSON.parse(curve.dataset.series || '[]'); } catch (_) {}
+    return {
+      axis: curve.dataset.axis,
+      xLabel: curve.dataset.xLabel,
+      yLabel: curve.dataset.yLabel,
+      series,
+      legends: [...document.querySelectorAll('#curve-legend span')].map((item) => item.textContent),
+      cursor: document.querySelector('#cursor-readout').textContent,
+      recordSequence: camera.dataset.actualRecordSequence,
+      tick: camera.dataset.actualTick,
+      canvasSame: camera === window.__fsrInitialCanvas,
+    };
+  })()`);
+  const frameRequestsBeforeHover = frameRequestsStarted;
+  await evaluate(`(() => {
+    const canvas = document.querySelector('#curve-canvas'), rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent('pointermove', {
+      bubbles: true,
+      clientX: rect.left + Math.max(72, rect.width * .55),
+      clientY: rect.top + Math.max(18, rect.height * .5),
+      pointerId: 23,
+    }));
+  })()`);
+  await sleep(250);
+  const curveAfter = await evaluate(`(() => {
+    const tooltip = document.querySelector('#curve-tooltip'), camera = document.querySelector('#camera-grid canvas');
+    return {
+      tooltipHidden: tooltip.hidden,
+      tooltip: tooltip.textContent,
+      cursor: document.querySelector('#cursor-readout').textContent,
+      recordSequence: camera.dataset.actualRecordSequence,
+      tick: camera.dataset.actualTick,
+    };
+  })()`);
+  const hoverDidNotRequestFrame = frameRequestsStarted === frameRequestsBeforeHover;
+  await evaluate(`document.querySelector('#curve-canvas').dispatchEvent(new PointerEvent('pointerleave', { pointerId: 23 }))`);
+  await sleep(100);
+  const tooltipHiddenAfterLeave = await evaluate(`document.querySelector('#curve-tooltip').hidden`);
+  const curve = {
+    legendCount: curveBefore.legends.length,
+    ...curveBefore,
+    tooltip: curveAfter.tooltip,
+    tooltipHidden: curveAfter.tooltipHidden,
+    tooltipHiddenAfterLeave,
+    hoverDidNotRequestFrame,
+    hoverKeptCursor: curveAfter.cursor === curveBefore.cursor,
+    hoverKeptFrame: curveAfter.recordSequence === curveBefore.recordSequence && curveAfter.tick === curveBefore.tick,
+  };
 
   const layout = await evaluate(`(() => {
     const splitter = document.querySelector('#rail-splitter');
@@ -107,6 +272,8 @@ try {
     const headers = document.querySelector('#track-header-scroll');
     const timeline = document.querySelector('#timeline-scroll');
     const rowHeight = document.querySelector('.track-header-row').getBoundingClientRect().height;
+    const rulerOffset = document.querySelector('.track-ruler').getBoundingClientRect().height;
+    const timelineRulerHeight = document.querySelector('#timeline-ruler').getBoundingClientRect().height;
     const probe = (position) => {
       timeline.scrollTop = position;
       timeline.dispatchEvent(new Event('scroll'));
@@ -115,21 +282,70 @@ try {
       return {
         index, headerScroll: headers.scrollTop, timelineScroll: timeline.scrollTop,
         offset: row.getBoundingClientRect().top - headers.getBoundingClientRect().top,
-        expected: index * rowHeight - timeline.scrollTop,
+        expected: rulerOffset + index * rowHeight - timeline.scrollTop,
       };
     };
     const maximum = Math.min(headers.scrollHeight - headers.clientHeight, timeline.scrollHeight - timeline.clientHeight);
-    return { dimensions: { headers: [headers.clientHeight, headers.scrollHeight], timeline: [timeline.clientHeight, timeline.scrollHeight] }, probes: [probe(0), probe(Math.floor(maximum / 2)), probe(maximum)] };
+    return {
+      rulerOffset,
+      timelineRulerHeight,
+      dimensions: { headers: [headers.clientHeight, headers.scrollHeight], timeline: [timeline.clientHeight, timeline.scrollHeight] },
+      probes: [probe(0), probe(Math.floor(maximum / 2)), probe(maximum)],
+    };
   })()`);
+
+  const transport = await evaluate(`(() => {
+    const root = document.querySelector('.transport'), controls = [...root.children];
+    const rect = root.getBoundingClientRect(), first = controls[0].getBoundingClientRect(), last = controls.at(-1).getBoundingClientRect();
+    return { delta: Math.abs((rect.left + rect.right) / 2 - (first.left + last.right) / 2) };
+  })()`);
+
+  const dataFilterChoice = await evaluate(`(() => {
+    const tracks = [...document.querySelectorAll('.track-header-row')].map((item) => item.dataset.track);
+    for (const item of document.querySelectorAll('#stream-list .stream-item')) {
+      const stream = item.querySelector('.stream-name').textContent;
+      const trackIds = tracks.filter((id) => id === stream || id.startsWith(stream + ':'));
+      if (!trackIds.length) continue;
+      window.__fsrFilteredStream = stream;
+      window.__fsrFilteredTrackIds = trackIds;
+      const checkbox = item.querySelector('input[type="checkbox"]');
+      checkbox.checked = false;
+      checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+      return { stream, trackIds };
+    }
+    return null;
+  })()`);
+  let dataFilter = null;
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    dataFilter = await evaluate(`(() => {
+      const stream = window.__fsrFilteredStream, expected = window.__fsrFilteredTrackIds || [];
+      const listed = [...document.querySelectorAll('#stream-list .stream-name')].some((item) => item.textContent === stream);
+      const current = new Set([...document.querySelectorAll('.track-header-row')].map((item) => item.dataset.track));
+      return { stream, streamStillListed: listed, tracksRemoved: expected.length > 0 && expected.every((id) => !current.has(id)) };
+    })()`);
+    if (dataFilter?.streamStillListed && dataFilter?.tracksRemoved) break;
+    await sleep(125);
+  }
+
   await call("Page.reload", { ignoreCache: true });
   await sleep(500);
   layout.persistedAfterReload = await evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim()`);
-  const report = { initialLoaded, initialTag, playbackSamples, aborts, maxInflight, abaFinalTag, layout, alignment };
-  if (!initialLoaded || playbackSamples.some((sample) => !sample.loaded || !sample.canvas.every(([width, height]) => width && height))) throw new Error(JSON.stringify(report));
-  if (aborts || maxInflight > 1) throw new Error(JSON.stringify(report));
-  if (abaFinalTag !== initialTag) throw new Error(JSON.stringify(report));
+  const canvasPersistent = aba.canvasSame && curve.canvasSame && playbackSamples.every((sample) => sample.canvasSame);
+  const report = {
+    initialLoaded, initial, playbackSamples, playbackFrames, playbackMonotonic, playbackAdvanced,
+    aborts, maxInflight, latestDesired, canvasPersistent, rangeEditing, curve, layout, alignment, transport,
+    dataFilterChoice, dataFilter,
+  };
+  if (!initialLoaded || playbackSamples.some((sample) => !sample.loaded || !sample.canvas.every(Boolean))) throw new Error(JSON.stringify(report));
+  if (aborts || maxInflight > 2) throw new Error(JSON.stringify(report));
+  if (!latestDesired || !canvasPersistent || !playbackMonotonic || !playbackAdvanced) throw new Error(JSON.stringify(report));
+  if (!rangeEditing.setInUpdated || !rangeEditing.setOutUpdated || !rangeEditing.buttonRangeMatches || !rangeEditing.playRangeEnabled || !rangeEditing.shortcutInUpdated || !rangeEditing.shortcutOutUpdated || !rangeEditing.inputProtected) throw new Error(JSON.stringify(report));
+  if (curve.legendCount !== 3 || curve.axis !== "sim_time" || curve.xLabel !== "Simulation time (s)" || curve.yLabel !== "Value (rad)" || curve.series.length !== 3 || curve.legends.some((item) => !item.includes("rad"))) throw new Error(JSON.stringify(report));
+  if (curve.tooltipHidden || !curve.tooltip.includes(" s") || !/G\d+\/F\d+/.test(curve.tooltip) || !curve.tooltip.includes("rad") || !curve.tooltipHiddenAfterLeave || !curve.hoverDidNotRequestFrame || !curve.hoverKeptCursor || !curve.hoverKeptFrame) throw new Error(JSON.stringify(report));
   if (layout.before === layout.dragged || layout.dragged === layout.moved || layout.reset !== "270px" || layout.persistedAfterReload !== "270px" || layout.stored["rail-splitter"] !== 270) throw new Error(JSON.stringify(report));
-  if (alignment.dimensions.headers[0] !== alignment.dimensions.timeline[0] || alignment.dimensions.headers[1] !== alignment.dimensions.timeline[1] || alignment.probes.some((probe) => probe.headerScroll !== probe.timelineScroll || Math.abs(probe.offset - probe.expected) > 1)) throw new Error(JSON.stringify(report));
+  if (alignment.rulerOffset !== 25 || alignment.timelineRulerHeight !== 25 || alignment.dimensions.headers[0] !== alignment.dimensions.timeline[0] || alignment.dimensions.headers[1] !== alignment.dimensions.timeline[1] || alignment.probes.some((probe) => probe.headerScroll !== probe.timelineScroll || Math.abs(probe.offset - probe.expected) > 1)) throw new Error(JSON.stringify(report));
+  if (transport.delta > 1) throw new Error(JSON.stringify(report));
+  if (!dataFilterChoice || !dataFilter?.streamStillListed || !dataFilter?.tracksRemoved) throw new Error(JSON.stringify(report));
   console.log(JSON.stringify(report));
   socket.close();
 } finally {

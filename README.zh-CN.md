@@ -39,7 +39,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a4` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
+Viewer `0.1.0a5` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
 `0.1.0a12` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
 或任何仿真后端。Replay 0.2.10 支持精确 pin 的 FSR 0.2.0 离线读取合同。
 
@@ -73,6 +73,10 @@ fsr_viewer inspect ./records/run.fsr --json
 ```bash
 fsr_viewer serve ./records/run.fsr
 ```
+
+设置播放或导出区间时，先拖动红色播放线，点击 **Set In**（或按 `I`），再次移动后点击
+**Set Out**（或按 `O`）。蓝色 In/Out 标记也可以直接拖动，**Play range** 只播放该区间。
+点击某条数据轨道上的点只会打开记录详情，不会移动播放线或区间。
 
 要在 Linux 中启用双击打开，当前用户只需执行一次：
 
@@ -146,6 +150,7 @@ Web 前端和读取服务是两个独立层。所有数据接口都要求在 `X-
 | `GET /api/v1/inspect` | 完整性、Manifest、流和 Gap 摘要 |
 | `GET /api/v1/streams` | 带计数信息的索引流描述 |
 | `GET /api/v1/timeline` | 按流、类型、generation、tick 或时间筛选 |
+| `GET /api/v1/timeline-overview` | 有界的完整录制概览，以及感知 generation 的时间/帧域 |
 | `GET /api/v1/record` | 读取一条类型化非媒体记录 |
 | `GET /api/v1/series` | 读取有界范围内的数值序列 |
 | `GET /api/v1/cameras` | 相机别名与流角色 |
@@ -200,10 +205,18 @@ JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分
 synthetic FSR fixture 用于 hostile input、Gap、多机器人/非 Panda 轴名和可预测取消清理，不能
 当作性能证据。
 
-Workbench 是本地桌面式工作区：基于 Manifest 的层级和任意实体已声明轴、
-target/measured/error 关节曲线、多相机选择、In/Out 时间轴区间与循环播放，以及后台 FSR 子集、
-Bundle、MP4 导出。作业有界、私有 `.part` 文件只在成功后原子发布、会过期，取消后拒绝下载。
-尚未支持两份录制对比、浏览器拖放或可恢复/持久化作业。
+Workbench 是本地桌面式工作区：基于 Manifest 的层级和任意实体已声明轴、带单位与点位悬浮
+信息的 target/measured/error 关节曲线、多相机选择、可缩放的仿真时间或 Frame ID 时间轴、
+可拖动播放线、In/Out 区间播放，以及后台 FSR 子集、Bundle、MP4 导出。数据通道复选框只控制
+Timeline/Curves 中整条轨道的显示，不会删除 FSR 数据，也不会静默改变导出输入。
+
+播放链路使用持久 Canvas、精确 RGB 时钟、latest-wins 上屏策略、有界并发请求、向前预取，
+以及按字节限制的解码帧与 Blob 两级 LRU 缓存。帧响应带私有且不可变的缓存语义，因此页面缓存
+淘汰后浏览器仍可复用。该边界允许未来替换为签名 URL/CDN 传输；本版不宣称已经实现共享
+CDN、离线缓存或云端分片媒体服务。
+
+导出作业有界、私有 `.part` 文件只在成功后原子发布、会过期，取消后拒绝下载。尚未支持
+两份录制对比、浏览器拖放或可恢复/持久化作业。
 
 以下项目仍是发布门禁，不能视为已完成：
 

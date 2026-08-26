@@ -390,6 +390,18 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 ),
             )
             return
+        if path == "/api/v1/timeline-overview":
+            self._json(
+                HTTPStatus.OK,
+                document.timeline_overview(
+                    stream_ids=_many(values, "stream"),
+                    kinds=_many(values, "kind"),
+                    query=_range(values),
+                    points_per_stream=_integer(values, "points_per_stream", 512, 2),
+                    include_gaps=_boolean(values, "include_gaps", True),
+                ),
+            )
+            return
         if path == "/api/v1/record":
             self._json(
                 HTTPStatus.OK,
@@ -441,11 +453,20 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 sim_time_s=_optional_float(values, "time", 0.0),
                 mode=_optional(values, "mode") or "at_or_before",
             )
+            frame_headers = {
+                "X-FSR-Record-Sequence": str(metadata["record_sequence"]),
+                "X-FSR-Generation": str(metadata["generation"]),
+                "X-FSR-Tick": str(metadata["tick"]),
+                "ETag": f'"fsr-frame-{metadata["record_sequence"]}"',
+            }
+            if metadata.get("sim_time_s") is not None:
+                frame_headers["X-FSR-Sim-Time"] = str(metadata["sim_time_s"])
             self._bytes(
                 HTTPStatus.OK,
                 png,
                 "image/png",
-                extra_headers={"X-FSR-Record-Sequence": str(metadata["record_sequence"])},
+                extra_headers=frame_headers,
+                cache="private, max-age=31536000, immutable",
             )
             return
         if path == "/api/v1/calibration":
@@ -771,7 +792,15 @@ def _payload_float(payload: Mapping[str, object], key: str, default: float, mini
 
 
 def _payload_range(payload: Mapping[str, object]) -> RangeQuery:
-    allowed = {"generation", "start_tick", "end_tick", "start_time", "end_time"}
+    allowed = {
+        "generation",
+        "start_tick",
+        "end_tick",
+        "start_time",
+        "end_time",
+        "start_sequence",
+        "end_sequence",
+    }
     values = {key: [str(value)] for key, value in payload.items() if key in allowed}
     return _range(values)
 
@@ -794,6 +823,8 @@ def _range(values: Mapping[str, list[str]]) -> RangeQuery:
         end_tick=_optional_integer(values, "end_tick", 0),
         start_sim_time_s=_optional_float(values, "start_time", 0.0),
         end_sim_time_s=_optional_float(values, "end_time", 0.0),
+        start_record_sequence=_optional_integer(values, "start_sequence", 0),
+        end_record_sequence=_optional_integer(values, "end_sequence", 0),
         after_record_sequence=_optional_integer(values, "after", 0),
     )
 

@@ -11,14 +11,25 @@ const COLORS = [
   "#34d399",
 ];
 const ROW_H = 38,
+  RULER_H = 25,
   PLOT_PAD = 12,
-  MAX_ROWS = 24,
+  MAX_ROWS = 128,
+  FRAME_CACHE_BYTES = 20 * 1024 * 1024,
+  BLOB_CACHE_BYTES = 32 * 1024 * 1024,
+  FRAME_PREFETCH_COUNT = 4,
+  FRAME_PREFETCH_CONCURRENCY = 2,
   LAYOUT_STORAGE_KEY = "fastsim-fsr-viewer.layout.v1";
 const state = {
   streams: [],
   cameras: [],
   workspace: null,
   timeline: [],
+  timelineByStream: new Map(),
+  frameClocks: [],
+  frameIndex: new Map(),
+  clockDomain: null,
+  frameDomains: [],
+  simDomains: [],
   rows: [],
   selected: new Set(),
   hidden: new Set(),
@@ -27,10 +38,28 @@ const state = {
   collapsed: new Set(),
   cursor: null,
   range: null,
+  axisMode: "sim_time",
+  selectedPoint: null,
   dragging: null,
   zoom: 1,
+  viewStart: null,
   visibleCameras: new Set(),
   cache: new Map(),
+  cacheBytes: 0,
+  blobCache: new Map(),
+  blobCacheBytes: 0,
+  framePromises: new Map(),
+  frameFetchQueue: [],
+  frameFetchActive: 0,
+  cameraClocks: new Map(),
+  cameraClockPages: new Map(),
+  cameraClockPromises: new Map(),
+  prefetchQueue: [],
+  prefetchQueued: new Set(),
+  prefetchActive: 0,
+  presentedFrames: 0,
+  cacheHits: 0,
+  presentationStats: new Map(),
   frameScheduler: {
     running: false,
     pending: null,
@@ -40,8 +69,16 @@ const state = {
   },
   curveAbort: null,
   curveData: [],
+  curveHover: null,
+  curveHoverFrame: null,
+  curveLayout: null,
   selectedEntity: null,
   selectedAxis: null,
+  selectedAxes: new Set(),
+  currentValuesLast: 0,
+  currentValuesTimer: null,
+  currentValuesRunning: false,
+  currentValuesPending: false,
   playing: false,
   playTimer: null,
   playbackStart: 0,
@@ -72,7 +109,7 @@ async function boot() {
   state.streams.forEach((stream) => state.selected.add(stream.stream_id));
   state.cameras.forEach((camera) => state.visibleCameras.add(camera.camera));
   $("health").className = "health ok";
-  $("health").lastChild.textContent = "Verified offline session";
+  $("health").textContent = "Verified";
   $("file-name").textContent = inspect.file.name;
   $("file-size").textContent = formatBytes(inspect.file.size_bytes);
   $("metric-integrity").textContent = inspect.integrity.primary_integrity;
@@ -88,26 +125,32 @@ async function boot() {
   renderCameraPicker();
   renderHierarchy();
   renderCurvePicker();
+  populateExportOptions();
   await refreshTimeline();
-  await refreshCurves();
+  await loadInitialCameraClocks();
   await requestFrames();
 }
 
 function buildRows() {
-  const semantic =
-    state.workspace?.series?.filter((item) => item.kind === "observation") ||
-    [];
-  if (semantic.length)
-    return semantic.slice(0, MAX_ROWS).map((item, index) => ({
+  const rows = [],
+    represented = new Set(),
+    semantic =
+      state.workspace?.series?.filter((item) => item.kind === "observation") ||
+      [];
+  semantic.forEach((item, index) => {
+    represented.add(item.stream_id);
+    rows.push({
       id: item.field || `${item.stream_id}:${item.component || 0}`,
       stream: state.streams.find(
         (stream) => stream.stream_id === item.stream_id,
       ) || { stream_id: item.stream_id, attributes: {} },
       group: item.entity_id?.startsWith("robots.")
         ? "Robots"
-        : item.entity_id?.startsWith("sensors.")
-          ? "Cameras"
-          : "Other",
+        : item.entity_id?.startsWith("objects.")
+          ? "Objects"
+          : item.entity_id?.startsWith("sensors.")
+            ? "Cameras"
+            : "Other",
       component: item.component || 0,
       count: 1,
       color: COLORS[index % COLORS.length],
@@ -117,18 +160,34 @@ function buildRows() {
       type: "observation",
       unit: item.unit || "—",
       current: "—",
-    }));
-  const rows = [];
-  state.streams.forEach((stream, index) => {
-    const group = groupFor(stream);
-    const shape = stream.attributes?.shape;
-    const values =
-      Array.isArray(shape) &&
-      shape.length === 1 &&
-      shape[0] > 1 &&
-      shape[0] <= 8
-        ? shape[0]
-        : 1;
+    });
+  });
+
+  const groupPriority = {
+    Control: 0,
+    Robots: 1,
+    Objects: 2,
+    Events: 3,
+    Cameras: 4,
+    Other: 5,
+  };
+  const remaining = state.streams
+    .filter((stream) => !represented.has(stream.stream_id))
+    .sort(
+      (left, right) =>
+        groupPriority[groupFor(left)] - groupPriority[groupFor(right)] ||
+        left.stream_id.localeCompare(right.stream_id),
+    );
+  remaining.forEach((stream, streamIndex) => {
+    const group = groupFor(stream),
+      shape = stream.attributes?.shape,
+      values =
+        Array.isArray(shape) &&
+        shape.length === 1 &&
+        shape[0] > 1 &&
+        shape[0] <= 8
+          ? shape[0]
+          : 1;
     for (let component = 0; component < values; component += 1) {
       rows.push({
         id: `${stream.stream_id}:${component}`,
@@ -136,7 +195,7 @@ function buildRows() {
         group,
         component,
         count: values,
-        color: COLORS[(index + component) % COLORS.length],
+        color: COLORS[(semantic.length + streamIndex + component) % COLORS.length],
         name: readable(stream, component, values),
         path: component
           ? `${stream.stream_id}.value.${component}`
@@ -191,22 +250,22 @@ function renderStreams() {
     .forEach((stream) => {
       const row = document.createElement("label");
       row.className = "stream-item";
+      row.title = `${stream.stream_id}\nChecked: visible on Timeline and Curves. Hidden channels remain in the FSR file.`;
       const check = document.createElement("input");
       check.type = "checkbox";
       check.checked = state.selected.has(stream.stream_id);
+      check.setAttribute("aria-label", `Show ${stream.stream_id} on timeline`);
       check.onchange = () => {
         check.checked
           ? state.selected.add(stream.stream_id)
           : state.selected.delete(stream.stream_id);
-        refreshTimeline().catch(showError);
+        renderCurvePicker();
+        refreshTimeline().then(refreshCurves).catch(showError);
       };
       const name = document.createElement("span");
       name.className = "stream-name";
       name.textContent = stream.stream_id;
-      const kind = document.createElement("span");
-      kind.className = "stream-kind";
-      kind.textContent = stream.kind;
-      row.append(check, name, kind);
+      row.append(check, name);
       root.append(row);
     });
 }
@@ -218,8 +277,8 @@ function renderCameraPicker() {
       new Option(
         `${camera.camera} · ${camera.frame_count}`,
         camera.camera,
-        true,
-        true,
+        state.visibleCameras.has(camera.camera),
+        state.visibleCameras.has(camera.camera),
       ),
     ),
   );
@@ -233,10 +292,11 @@ function renderHierarchy() {
   values.forEach((entity) => {
     const button = document.createElement("button");
     button.className = "entity-row";
-    button.textContent = `◇ ${entity.label}`;
+    button.textContent = entity.label;
     button.onclick = async () => {
       state.selectedEntity = entity.id;
       state.selectedAxis = null;
+      state.selectedAxes.clear();
       renderCurvePicker();
       refreshCurves().catch(showError);
       const item = semanticClock();
@@ -259,40 +319,117 @@ function renderHierarchy() {
 }
 
 async function refreshTimeline() {
-  const query = new URLSearchParams({ limit: "2000", include_gaps: "true" });
+  if (!state.selected.size) {
+    state.timeline = [];
+    state.timelineByStream = new Map();
+    state.frameClocks = [];
+    state.frameIndex = new Map();
+    state.rows = buildRows();
+    $("timeline-status").textContent = "0 records · 0 tracks";
+    renderTrackHeaders();
+    drawTimeline();
+    syncCursor();
+    return;
+  }
+  const query = new URLSearchParams({
+    points_per_stream: "768",
+    include_gaps: "true",
+  });
   if (state.selected.size && state.selected.size !== state.streams.length)
     state.selected.forEach((id) => query.append("stream", id));
-  const data = await getJSON(`/api/v1/timeline?${query}`);
+  const data = await getJSON(`/api/v1/timeline-overview?${query}`);
   state.timeline = data.items;
+  state.timelineByStream = new Map();
+  state.timeline.forEach((item) => {
+    const values = state.timelineByStream.get(item.stream_id) || [];
+    values.push(item);
+    state.timelineByStream.set(item.stream_id, values);
+  });
+  state.clockDomain = data.domain || null;
+  state.frameDomains = data.domain?.generations || [];
+  state.simDomains = data.domain?.generations || [];
+  buildFrameClockIndex();
+  if (
+    state.axisMode === "sim_time" &&
+    !state.timeline.some((item) => Number.isFinite(item.sim_time_s))
+  ) {
+    state.axisMode = "frame_id";
+    $("axis-mode").value = "frame_id";
+  }
   if (state.cursor === null) {
     const first = state.cameras[0]?.first;
     state.cursor = Number.isFinite(first?.sim_time_s)
-      ? first.sim_time_s
+      ? itemValue(first)
       : axis().min;
   }
   $("timeline-status").textContent =
-    `${data.items.length.toLocaleString()} records · ${visibleRows().length} visible semantic tracks`;
+    `${(data.source_record_count ?? data.items.length).toLocaleString()} records · ${visibleRows().length} tracks${data.sampled ? " · overview" : ""}`;
   renderTrackHeaders();
   drawTimeline();
   syncCursor();
 }
+function buildFrameClockIndex() {
+  const clocks = new Map();
+  state.timeline.forEach((item) => {
+    if (!Number.isFinite(item.generation) || !Number.isFinite(item.tick)) return;
+    const key = `${item.generation}:${item.tick}`;
+    if (!clocks.has(key))
+      clocks.set(key, {
+        key,
+        generation: item.generation,
+        tick: item.tick,
+        sim_time_s: item.sim_time_s,
+        record_sequence: item.record_sequence,
+      });
+  });
+  state.frameClocks = [...clocks.values()].sort(
+    (left, right) => left.record_sequence - right.record_sequence,
+  );
+  state.frameIndex = new Map(
+    state.frameClocks.map((clock, index) => [clock.key, index]),
+  );
+}
 function visibleRows() {
   return state.rows.filter(
     (row) =>
+      state.selected.has(row.stream.stream_id) &&
       !state.hidden.has(row.id) &&
       (!state.solo || state.solo === row.id) &&
       state.groupOpen.has(row.group),
   );
 }
 function axis() {
-  const values = state.timeline.map((item) =>
-    Number.isFinite(item.sim_time_s) ? item.sim_time_s : item.record_sequence,
-  );
-  const min = values.length ? Math.min(...values) : 0,
-    max = values.length ? Math.max(...values) : 1,
+  const values = state.timeline.map(itemValue).filter(Number.isFinite);
+  const domainMin =
+      state.axisMode === "frame_id"
+        ? state.clockDomain?.frame_count
+          ? 0
+          : null
+        : Number.isFinite(state.clockDomain?.simulation_duration_s)
+          ? 0
+          : null,
+    domainMax =
+      state.axisMode === "frame_id"
+        ? state.clockDomain?.frame_count
+          ? state.clockDomain.frame_count - 1
+          : null
+        : state.clockDomain?.simulation_duration_s,
+    min = Number.isFinite(domainMin)
+      ? domainMin
+      : values.length
+        ? Math.min(...values)
+        : 0,
+    max = Number.isFinite(domainMax)
+      ? domainMax
+      : values.length
+        ? Math.max(...values)
+        : 1,
     span = Math.max(max - min, 0.0001),
-    shown = span / state.zoom;
-  return { min, max, start: min, end: min + shown, span };
+    shown = span / state.zoom,
+    latestStart = Math.max(min, max - shown),
+    start = Math.max(min, Math.min(latestStart, state.viewStart ?? min));
+  state.viewStart = start;
+  return { min, max, start, end: start + shown, span, shown };
 }
 function xFor(value, width, a) {
   return (
@@ -306,10 +443,165 @@ function valueFor(x, width, a) {
       (a.end - a.start)
   );
 }
-function itemValue(item) {
-  return Number.isFinite(item.sim_time_s)
-    ? item.sim_time_s
-    : item.record_sequence;
+function itemValue(item, mode = state.axisMode) {
+  if (mode === "frame_id") {
+    const domain = state.frameDomains.find(
+      (candidate) => candidate.generation === item.generation,
+    );
+    if (domain && Number.isFinite(item.tick))
+      return domain.offset + item.tick - domain.min_tick;
+    const ordinal = state.frameIndex.get(`${item.generation}:${item.tick}`);
+    return Number.isFinite(ordinal) ? ordinal : Number.NaN;
+  }
+  if (!Number.isFinite(item.sim_time_s)) return Number.NaN;
+  const domain = state.simDomains.find(
+    (candidate) => candidate.generation === item.generation,
+  );
+  return domain && Number.isFinite(domain.min_sim_time_s)
+    ? domain.time_offset_s + item.sim_time_s - domain.min_sim_time_s
+    : item.sim_time_s;
+}
+function niceScaleStep(span, targetCount, integer) {
+  const raw = Math.max(span / Math.max(1, targetCount), Number.EPSILON),
+    magnitude = 10 ** Math.floor(Math.log10(raw)),
+    normalized = raw / magnitude,
+    multiple = normalized <= 1 ? 1 : normalized <= 2 ? 2 : normalized <= 5 ? 5 : 10,
+    step = multiple * magnitude;
+  return integer ? Math.max(1, Math.ceil(step)) : step;
+}
+function scaleTicks(a, width) {
+  const step = niceScaleStep(
+      a.end - a.start,
+      Math.max(2, Math.floor(width / 105)),
+      state.axisMode === "frame_id",
+    ),
+    values = [],
+    first = Math.ceil(a.start / step) * step;
+  for (let value = first; value <= a.end + step * 0.0001; value += step)
+    values.push(value);
+  return { step, values };
+}
+function axisText(value, compact = false) {
+  if (!Number.isFinite(value)) return "—";
+  if (state.axisMode === "frame_id") {
+    const domain =
+      state.frameDomains.find(
+        (candidate) =>
+          value >= candidate.offset &&
+          value <= candidate.offset + candidate.max_tick - candidate.min_tick,
+      ) || state.frameDomains.at(-1);
+    if (!domain) return "Frame —";
+    const tick = domain.min_tick + Math.round(value - domain.offset);
+    return state.frameDomains.length > 1
+      ? `G${domain.generation}/F${tick}`
+      : `#${tick}`;
+  }
+  const decimals = compact ? (Math.abs(value) < 10 ? 2 : 1) : 3;
+  return `${value.toFixed(decimals)} s`;
+}
+function axisTickText(value, step) {
+  if (state.axisMode === "frame_id") return axisText(value, true);
+  const decimals = Math.max(
+    0,
+    Math.min(6, Math.ceil(-Math.log10(Math.max(step, 0.000001))) + 1),
+  );
+  return `${value.toFixed(decimals)} s`;
+}
+function setTimelineZoom(value, anchor = state.cursor) {
+  const before = axis(),
+    ratio = Math.max(
+      0,
+      Math.min(1, (anchor - before.start) / Math.max(before.shown, Number.EPSILON)),
+    );
+  state.zoom = Math.max(1, Math.min(128, Number(value) || 1));
+  const shown = before.span / state.zoom,
+    latestStart = Math.max(before.min, before.max - shown);
+  state.viewStart = Math.max(
+    before.min,
+    Math.min(latestStart, anchor - shown * ratio),
+  );
+  $("timeline-zoom").value = String(state.zoom);
+  drawTimeline();
+  drawCurves();
+}
+function panTimeline(fraction) {
+  const a = axis(),
+    latestStart = Math.max(a.min, a.max - a.shown);
+  state.viewStart = Math.max(
+    a.min,
+    Math.min(latestStart, a.start + a.shown * fraction),
+  );
+  drawTimeline();
+  drawCurves();
+}
+function ensureCursorVisible() {
+  const a = axis();
+  if (state.cursor < a.start)
+    state.viewStart = Math.max(a.min, state.cursor - a.shown * 0.08);
+  else if (state.cursor > a.end)
+    state.viewStart = Math.min(
+      Math.max(a.min, a.max - a.shown),
+      state.cursor - a.shown * 0.92,
+    );
+}
+function drawRuler(width, a, ticks) {
+  const canvas = $("timeline-ruler"),
+    ratio = devicePixelRatio || 1;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${RULER_H}px`;
+  if (canvas.width !== width * ratio) canvas.width = width * ratio;
+  if (canvas.height !== RULER_H * ratio) canvas.height = RULER_H * ratio;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.fillStyle = "#202125";
+  ctx.fillRect(0, 0, width, RULER_H);
+  ctx.strokeStyle = "#4a4c52";
+  ctx.beginPath();
+  ctx.moveTo(0, RULER_H - 0.5);
+  ctx.lineTo(width, RULER_H - 0.5);
+  ctx.stroke();
+  ctx.font = '10px "DejaVu Sans Mono", monospace';
+  ctx.textBaseline = "top";
+  ticks.values.forEach((value) => {
+    const x = xFor(value, width, a);
+    ctx.strokeStyle = "#676a72";
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, RULER_H - 7);
+    ctx.lineTo(x + 0.5, RULER_H);
+    ctx.stroke();
+    ctx.fillStyle = "#b6bbc4";
+    ctx.fillText(
+      axisTickText(value, ticks.step),
+      Math.min(width - 70, x + 4),
+      4,
+    );
+  });
+  if (state.range) {
+    const left = xFor(state.range.in, width, a),
+      right = xFor(state.range.out, width, a);
+    ctx.fillStyle = "#60a5fa";
+    ctx.beginPath();
+    ctx.moveTo(left, RULER_H - 13);
+    ctx.lineTo(left - 7, RULER_H - 2);
+    ctx.lineTo(left + 7, RULER_H - 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(right, 13);
+    ctx.lineTo(right - 7, 2);
+    ctx.lineTo(right + 7, 2);
+    ctx.closePath();
+    ctx.fill();
+  }
+  const playhead = xFor(state.cursor, width, a);
+  ctx.strokeStyle = "#ff4d4f";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(playhead, 0);
+  ctx.lineTo(playhead, RULER_H);
+  ctx.stroke();
+  canvas.dataset.axis = state.axisMode;
+  canvas.dataset.playheadColor = "#ff4d4f";
 }
 function drawTimeline() {
   const canvas = $("timeline"),
@@ -318,14 +610,35 @@ function drawTimeline() {
     a = axis(),
     width = Math.max(scroll.clientWidth, 1100),
     height = Math.max(210, rows.length * ROW_H),
-    ratio = devicePixelRatio || 1;
+    ratio = devicePixelRatio || 1,
+    ticks = scaleTicks(a, width);
+  drawRuler(width, a, ticks);
+  const stage = $("timeline-stage");
+  stage.style.width = `${width}px`;
+  stage.style.height = `${height}px`;
   canvas.style.width = `${width}px`;
   canvas.style.height = `${height}px`;
-  canvas.width = width * ratio;
-  canvas.height = height * ratio;
+  if (canvas.width !== width * ratio) canvas.width = width * ratio;
+  if (canvas.height !== height * ratio) canvas.height = height * ratio;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.clearRect(0, 0, width, height);
+  ctx.fillStyle = "#18191c";
+  ctx.fillRect(0, 0, width, height);
+  if (state.range) {
+    const left = xFor(state.range.in, width, a),
+      right = xFor(state.range.out, width, a);
+    ctx.fillStyle = "#60a5fa18";
+    ctx.fillRect(left, 0, right - left, height);
+  }
+  ctx.strokeStyle = "#2a2b2f";
+  ctx.lineWidth = 1;
+  ticks.values.forEach((value) => {
+    const x = xFor(value, width, a);
+    ctx.beginPath();
+    ctx.moveTo(x + 0.5, 0);
+    ctx.lineTo(x + 0.5, height);
+    ctx.stroke();
+  });
   rows.forEach((row, index) => {
     const y = index * ROW_H + ROW_H / 2;
     ctx.strokeStyle = "#343434";
@@ -333,7 +646,7 @@ function drawTimeline() {
     ctx.moveTo(0, (index + 1) * ROW_H - 0.5);
     ctx.lineTo(width, (index + 1) * ROW_H - 0.5);
     ctx.stroke();
-    state.timeline.forEach((item) => {
+    (state.timelineByStream.get(row.stream.stream_id) || []).forEach((item) => {
       if (item.stream_id !== row.stream.stream_id) return;
       const x = xFor(itemValue(item), width, a);
       if (x < 0 || x > width) return;
@@ -341,13 +654,22 @@ function drawTimeline() {
       ctx.beginPath();
       ctx.arc(x, y, row.type === "image" ? 3.5 : 2.1, 0, Math.PI * 2);
       ctx.fill();
+      if (
+        state.selectedPoint?.stream_id === item.stream_id &&
+        state.selectedPoint?.record_sequence === item.record_sequence &&
+        state.selectedPoint?.row_id === row.id
+      ) {
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(x, y, 6, 0, Math.PI * 2);
+        ctx.stroke();
+      }
     });
   });
   if (state.range) {
     const left = xFor(state.range.in, width, a),
       right = xFor(state.range.out, width, a);
-    ctx.fillStyle = "#60a5fa25";
-    ctx.fillRect(left, 0, right - left, height);
     ctx.strokeStyle = "#60a5fa";
     ctx.lineWidth = 2;
     [left, right].forEach((x) => {
@@ -357,14 +679,34 @@ function drawTimeline() {
       ctx.stroke();
     });
   }
+  canvas.dataset.axis = state.axisMode;
+  canvas.dataset.playheadColor = "#ff4d4f";
+  drawTimelineOverlay(width, height, a);
+}
+function drawTimelineOverlay(
+  width = $("timeline").clientWidth,
+  height = $("timeline").clientHeight,
+  a = axis(),
+) {
+  const canvas = $("timeline-overlay"),
+    ratio = devicePixelRatio || 1;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+  if (canvas.width !== width * ratio) canvas.width = width * ratio;
+  if (canvas.height !== height * ratio) canvas.height = height * ratio;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
   const cursor = xFor(state.cursor, width, a);
-  ctx.strokeStyle = "#f8fafc";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(cursor, 0);
-  ctx.lineTo(cursor, height);
-  ctx.stroke();
-  canvas.dataset.axis = "simulation-time";
+  $("timeline-playhead").style.transform = `translateX(${cursor}px)`;
+  canvas.dataset.axis = state.axisMode;
+  canvas.dataset.playheadColor = "#ff4d4f";
+}
+function drawTimelineCursor() {
+  const width = $("timeline").clientWidth,
+    height = $("timeline").clientHeight,
+    a = axis();
+  drawRuler(width, a, scaleTicks(a, width));
+  drawTimelineOverlay(width, height, a);
 }
 function renderTrackHeaders() {
   const root = $("track-headers"),
@@ -376,7 +718,7 @@ function renderTrackHeaders() {
     line.className = "track-header-row";
     line.style.height = `${ROW_H}px`;
     line.dataset.track = row.id;
-    line.innerHTML = `<button class="track-eye" title="Visible">◉</button><i style="--track-color:${row.color}"></i><div class="track-copy"><strong>${escapeText(row.name)}</strong><span>${escapeText(row.path)} · ${row.type} · ${escapeText(String(row.unit))}</span></div><output>${escapeText(row.current)}</output><button class="track-lock" title="Lock">${state.locked.has(row.id) ? "▣" : "□"}</button><button class="track-solo" title="Solo">S</button>`;
+    line.innerHTML = `<button class="track-eye" title="Hide track" aria-label="Hide ${escapeText(row.name)}">×</button><i style="--track-color:${row.color}"></i><div class="track-copy" title="${escapeText(row.path)} | ${row.type} | ${escapeText(String(row.unit))}"><strong>${escapeText(row.name)}</strong><span>${escapeText(row.path)}</span></div><output>${escapeText(row.current)}</output><button class="track-lock" title="Lock" aria-label="Lock ${escapeText(row.name)}">${state.locked.has(row.id) ? "L" : ""}</button><button class="track-solo" title="Solo" aria-label="Solo ${escapeText(row.name)}">S</button>`;
     const [eye, , copy, value, lock, solo] = line.children;
     eye.onclick = () => {
       state.hidden.add(row.id);
@@ -449,11 +791,28 @@ async function updateCurrentValues() {
     });
   } catch (_) {}
 }
-function nearestItem() {
+function scheduleCurrentValues() {
+  state.currentValuesPending = true;
+  if (state.currentValuesRunning || state.currentValuesTimer) return;
+  const delay = Math.max(0, 200 - (performance.now() - state.currentValuesLast));
+  state.currentValuesTimer = setTimeout(async () => {
+    state.currentValuesTimer = null;
+    state.currentValuesRunning = true;
+    state.currentValuesPending = false;
+    try {
+      await updateCurrentValues();
+    } finally {
+      state.currentValuesRunning = false;
+      state.currentValuesLast = performance.now();
+      if (state.currentValuesPending) scheduleCurrentValues();
+    }
+  }, delay);
+}
+function nearestItemFor(value, mode = state.axisMode) {
   let best = null,
     distance = Infinity;
   state.timeline.forEach((item) => {
-    const d = Math.abs(itemValue(item) - state.cursor);
+    const d = Math.abs(itemValue(item, mode) - value);
     if (d < distance) {
       best = item;
       distance = d;
@@ -461,25 +820,134 @@ function nearestItem() {
   });
   return best;
 }
+function nearestItem() {
+  return nearestItemFor(state.cursor);
+}
+function mergeCameraClocks(camera, items) {
+  const merged = new Map(
+    [...(state.cameraClocks.get(camera) || []), ...items]
+      .filter((item) => item.kind !== "gap")
+      .map((item) => [item.record_sequence, item]),
+  );
+  state.cameraClocks.set(
+    camera,
+    [...merged.values()].sort(
+      (left, right) => left.record_sequence - right.record_sequence,
+    ),
+  );
+}
+async function loadCameraClockPage(camera, { generation, startTick, after } = {}) {
+  const metadata = state.cameras.find((item) => item.camera === camera),
+    stream = metadata?.roles?.rgb;
+  if (!stream) return;
+  const key = `${camera}/${generation ?? "-"}/${startTick ?? "-"}/${after ?? "-"}`;
+  if (state.cameraClockPromises.has(key)) return state.cameraClockPromises.get(key);
+  const operation = (async () => {
+    const query = new URLSearchParams({
+      stream,
+      limit: "2000",
+      include_gaps: "false",
+    });
+    if (Number.isFinite(generation)) query.set("generation", String(generation));
+    if (Number.isFinite(startTick)) query.set("start_tick", String(startTick));
+    if (Number.isFinite(after)) query.set("after", String(after));
+    const page = await getJSON(`/api/v1/timeline?${query}`);
+    mergeCameraClocks(camera, page.items);
+    state.cameraClockPages.set(camera, {
+      hasMore: page.has_more,
+      next: page.next_after_record_sequence,
+    });
+  })();
+  state.cameraClockPromises.set(key, operation);
+  try {
+    await operation;
+  } finally {
+    state.cameraClockPromises.delete(key);
+  }
+}
+async function loadInitialCameraClocks() {
+  await Promise.all(state.cameras.map((camera) => loadCameraClockPage(camera.camera)));
+}
+async function ensureCameraClocksAround(item) {
+  if (!item) return;
+  await Promise.all(
+    [...state.visibleCameras].map(async (camera) => {
+      const clocks = state.cameraClocks.get(camera) || [],
+        sameGeneration = clocks.filter(
+          (clock) => clock.generation === item.generation,
+        ),
+        first = sameGeneration[0],
+        last = sameGeneration.at(-1);
+      if (!first || item.tick < first.tick || item.tick > last.tick)
+        await loadCameraClockPage(camera, {
+          generation: item.generation,
+          startTick: item.tick,
+        });
+      else if (last && item.tick >= last.tick - 32) {
+        const page = state.cameraClockPages.get(camera);
+        if (page?.hasMore && Number.isFinite(page.next))
+          await loadCameraClockPage(camera, { after: page.next });
+      }
+    }),
+  );
+}
 function cameraFrameClock(camera, item) {
-  const first = camera?.first;
-  if (!first) return null;
-  return item?.generation === first.generation ? item : first;
+  const clocks = state.cameraClocks.get(camera?.camera) || [];
+  if (!clocks.length) return camera?.first || null;
+  if (!item) return clocks[0];
+  let best = null;
+  for (const clock of clocks) {
+    if (clock.generation > item.generation) break;
+    if (
+      clock.generation === item.generation &&
+      clock.tick <= item.tick
+    )
+      best = clock;
+    else if (clock.generation === item.generation && clock.tick > item.tick)
+      break;
+  }
+  return best || clocks.find((clock) => clock.generation === item.generation) || clocks[0];
 }
 function semanticClock() {
   return cameraFrameClock(state.cameras[0], nearestItem()) || nearestItem();
 }
 function setCursor(value) {
   state.cursor = snap(value);
+  ensureCursorVisible();
   $("cursor-readout").textContent = cursorText();
   $("state-clock").textContent = cursorText();
+  drawTimelineCursor();
+  drawCurves();
+  scheduleCurrentValues();
+  requestFrames();
+  ensureCameraClocksAround(nearestItem())
+    .then(requestFrames)
+    .catch(showError);
+}
+function changeAxisMode(mode) {
+  if (mode === state.axisMode) return;
+  const previous = state.axisMode,
+    cursorItem = nearestItemFor(state.cursor, previous),
+    inItem = state.range ? nearestItemFor(state.range.in, previous) : null,
+    outItem = state.range ? nearestItemFor(state.range.out, previous) : null;
+  state.axisMode = mode;
+  state.zoom = 1;
+  state.viewStart = null;
+  $("timeline-zoom").value = "1";
+  state.cursor = cursorItem ? itemValue(cursorItem, mode) : axis().min;
+  state.range =
+    inItem && outItem
+      ? {
+          in: Math.min(itemValue(inItem, mode), itemValue(outItem, mode)),
+          out: Math.max(itemValue(inItem, mode), itemValue(outItem, mode)),
+        }
+      : null;
+  syncCursor();
   drawTimeline();
   drawCurves();
-  updateCurrentValues();
-  requestFrames();
 }
 function cursorText() {
-  return Number.isFinite(state.cursor) ? `${state.cursor.toFixed(3)} s` : "—";
+  return axisText(state.cursor);
 }
 function snap(value) {
   let best = value,
@@ -498,8 +966,9 @@ function renderGroupControls() {
   root.replaceChildren();
   [...new Set(state.rows.map((row) => row.group))].forEach((group) => {
     const button = document.createElement("button");
-    button.className = "tiny ghost";
-    button.textContent = `${state.groupOpen.has(group) ? "▾" : "▸"} ${group}`;
+    button.className = `tiny ghost${state.groupOpen.has(group) ? " active" : ""}`;
+    button.textContent = group;
+    button.setAttribute("aria-pressed", String(state.groupOpen.has(group)));
     button.onclick = () => {
       state.groupOpen.has(group)
         ? state.groupOpen.delete(group)
@@ -512,7 +981,7 @@ function renderGroupControls() {
   });
   const restore = document.createElement("button");
   restore.className = "tiny ghost";
-  restore.textContent = "Restore hidden";
+  restore.textContent = "Reset";
   restore.onclick = () => {
     state.hidden.clear();
     state.solo = null;
@@ -522,88 +991,163 @@ function renderGroupControls() {
   root.append(restore);
 }
 function syncCursor() {
-  $("timeline").dataset.axis = state.timeline.some((item) =>
-    Number.isFinite(item.sim_time_s),
-  )
-    ? "simulation-time"
-    : "record-sequence";
+  $("timeline").dataset.axis = state.axisMode;
   $("cursor-readout").textContent = cursorText();
   $("state-clock").textContent = cursorText();
-  $("selection-readout").textContent = state.range
-    ? `${state.range.in.toFixed(3)}–${state.range.out.toFixed(3)} s`
-    : "All";
+  updateSelectionReadouts();
   renderGroupControls();
   requestFrames();
 }
+function updateSelectionReadouts() {
+  $("selection-readout").textContent = state.range
+    ? `${axisText(state.range.in, true)}–${axisText(state.range.out, true)}`
+    : "All";
+  $("in-out-readout").textContent = state.range
+    ? `In ${axisText(state.range.in, true)} · Out ${axisText(state.range.out, true)}`
+    : "In — · Out —";
+  $("play-selection").disabled = !state.range;
+}
+function setRangeBoundary(boundary) {
+  const a = axis(),
+    cursor = snap(state.cursor);
+  if (boundary === "in") {
+    const other = state.range?.out ?? a.max;
+    state.range = { in: Math.min(cursor, other), out: Math.max(cursor, other) };
+  } else {
+    const other = state.range?.in ?? a.min;
+    state.range = { in: Math.min(other, cursor), out: Math.max(other, cursor) };
+  }
+  updateSelectionReadouts();
+  drawTimeline();
+}
+function timelinePointAt(x, y, width, a) {
+  const rows = visibleRows(),
+    row = rows[Math.floor(y / ROW_H)];
+  if (!row) return null;
+  let best = null,
+    distance = 8;
+  (state.timelineByStream.get(row.stream.stream_id) || []).forEach((item) => {
+    if (item.kind === "gap" || item.stream_id !== row.stream.stream_id) return;
+    const candidate = Math.abs(xFor(itemValue(item), width, a) - x);
+    if (candidate <= distance) {
+      best = item;
+      distance = candidate;
+    }
+  });
+  return best ? { item: best, row } : null;
+}
+async function showTimelinePoint(item, row) {
+  const selected = {
+    stream_id: item.stream_id,
+    record_sequence: item.record_sequence,
+    row_id: row.id,
+  };
+  state.selectedPoint = selected;
+  drawTimeline();
+  activateTab($("inspect-tab-state"));
+  $("state-clock").textContent =
+    `${Number.isFinite(item.sim_time_s) ? `${item.sim_time_s.toFixed(3)} s` : "time —"} · Frame #${item.tick} · Record #${item.record_sequence}`;
+  $("entity-state").textContent = "Loading…";
+  const query = new URLSearchParams({
+    stream: item.stream_id,
+    sequence: String(item.record_sequence),
+  });
+  const record = await getJSON(`/api/v1/record?${query}`);
+  if (
+    state.selectedPoint?.stream_id !== selected.stream_id ||
+    state.selectedPoint?.record_sequence !== selected.record_sequence ||
+    state.selectedPoint?.row_id !== selected.row_id
+  )
+    return;
+  $("entity-state").textContent = JSON.stringify(
+    {
+      track: {
+        name: row.name,
+        path: row.path,
+        type: row.type,
+        unit: row.unit,
+      },
+      record,
+    },
+    null,
+    2,
+  );
+}
 function pointerDown(event) {
-  const canvas = $("timeline"),
+  const canvas = event.currentTarget,
+    timeline = $("timeline"),
     rect = canvas.getBoundingClientRect(),
     a = axis(),
-    x = event.clientX - rect.left + $("timeline-scroll").scrollLeft,
-    value = valueFor(x, canvas.clientWidth, a);
-  const handles = state.range
-    ? [
-        xFor(state.range.in, canvas.clientWidth, a),
-        xFor(state.range.out, canvas.clientWidth, a),
-      ]
-    : [];
-  const mode = handles.some((handle) => Math.abs(handle - x) < 9)
-    ? Math.abs(handles[0] - x) < Math.abs(handles[1] - x)
-      ? "in"
-      : "out"
-    : "range";
+    x = event.clientX - rect.left,
+    y = event.clientY - rect.top,
+    width = timeline.clientWidth,
+    value = valueFor(x, width, a),
+    point = canvas !== $("timeline-ruler") ? timelinePointAt(x, y, width, a) : null,
+    cursorX = xFor(state.cursor, width, a),
+    inX = state.range ? xFor(state.range.in, width, a) : Infinity,
+    outX = state.range ? xFor(state.range.out, width, a) : Infinity;
+  if (point) {
+    showTimelinePoint(point.item, point.row).catch(showError);
+    return;
+  }
+  let mode = null;
+  if (Math.abs(inX - x) <= 8) mode = "in";
+  else if (Math.abs(outX - x) <= 8) mode = "out";
+  else if (Math.abs(cursorX - x) <= 8) mode = "cursor";
+  if (!mode) return;
+  canvas.setPointerCapture?.(event.pointerId);
   state.dragging = {
     mode,
-    start: value,
+    target: canvas,
+    pointerId: event.pointerId,
     original: state.range && { ...state.range },
   };
-  if (mode === "range") state.range = { in: snap(value), out: snap(value) };
-  setCursor(value);
+  if (mode === "cursor") setCursor(value);
 }
 function pointerMove(event) {
-  if (!state.dragging) return;
-  const canvas = $("timeline"),
+  if (!state.dragging || state.dragging.target !== event.currentTarget) return;
+  const canvas = event.currentTarget,
+    timeline = $("timeline"),
     rect = canvas.getBoundingClientRect(),
     a = axis(),
     value = snap(
       valueFor(
-        event.clientX - rect.left + $("timeline-scroll").scrollLeft,
-        canvas.clientWidth,
+        event.clientX - rect.left,
+        timeline.clientWidth,
         a,
       ),
     ),
     drag = state.dragging;
-  if (drag.mode === "range")
-    state.range = {
-      in: Math.min(drag.start, value),
-      out: Math.max(drag.start, value),
-    };
-  else if (drag.mode === "in")
+  if (drag.mode === "cursor") {
+    setCursor(value);
+    return;
+  }
+  if (drag.mode === "in")
     state.range = { ...drag.original, in: Math.min(value, drag.original.out) };
   else
     state.range = { ...drag.original, out: Math.max(value, drag.original.in) };
-  setCursor(value);
+  updateSelectionReadouts();
+  drawTimeline();
 }
-function pointerUp() {
+function pointerUp(event) {
+  if (event && state.dragging?.target === event.currentTarget)
+    event.currentTarget.releasePointerCapture?.(state.dragging.pointerId);
   state.dragging = null;
-  if (state.range && state.range.in === state.range.out) state.range = null;
-  $("selection-readout").textContent = state.range
-    ? `${state.range.in.toFixed(3)}–${state.range.out.toFixed(3)} s`
-    : "All";
-  $("in-out-readout").textContent = state.range
-    ? `In ${state.range.in.toFixed(3)} · Out ${state.range.out.toFixed(3)}`
-    : "In — · Out —";
+  updateSelectionReadouts();
   drawTimeline();
 }
 function frameWork() {
   const item = nearestItem();
-  const cameras = [...state.visibleCameras].slice(0, 9).map((camera) => {
-    const clock = cameraFrameClock(
-      state.cameras.find((value) => value.camera === camera),
-      item,
-    );
-    return { camera, generation: clock?.generation, tick: clock?.tick };
-  });
+  const cameras = [...state.visibleCameras]
+    .slice(0, 9)
+    .map((camera) => {
+      const clock = cameraFrameClock(
+        state.cameras.find((value) => value.camera === camera),
+        item,
+      );
+      return clock ? { camera, ...clock } : null;
+    })
+    .filter(Boolean);
   return {
     cameras,
     signature: cameras
@@ -650,67 +1194,284 @@ async function drainFrameRequests() {
 }
 
 async function renderFrameWork(work) {
-  const fragment = document.createDocumentFragment();
-  const results = await Promise.all(work.cameras.map(createFrameTile));
-  results.forEach(({ tile }) => fragment.append(tile));
-  const rendered = results.every(({ rendered: success }) => success);
-  if (!results.length)
-    fragment.append(
+  ensureCameraLayout(work.cameras);
+  const results = await Promise.all(
+    work.cameras.map(async (clock) => {
+      try {
+        return { ...clock, bitmap: await loadFrameBitmap(clock) };
+      } catch (error) {
+        return { ...clock, bitmap: null, error };
+      }
+    }),
+  );
+  if (
+    state.frameScheduler.pending &&
+    state.frameScheduler.pending.signature !== work.signature
+  )
+    return false;
+  await new Promise((resolve) => requestAnimationFrame(resolve));
+  if (
+    state.frameScheduler.pending &&
+    state.frameScheduler.pending.signature !== work.signature
+  )
+    return false;
+  results.forEach(presentCameraFrame);
+  requestAnimationFrame(fitCameraCanvases);
+  results.forEach(queueAdjacentFrames);
+  return results.every((result) => result.bitmap);
+}
+
+function ensureCameraLayout(cameras) {
+  const root = $("camera-grid"),
+    wanted = new Set(cameras.map((item) => item.camera));
+  root.querySelectorAll(".camera-tile").forEach((tile) => {
+    if (!wanted.has(tile.dataset.camera)) tile.remove();
+  });
+  root.querySelectorAll(".empty").forEach((item) => item.remove());
+  cameras.forEach(({ camera }) => {
+    let tile = [...root.querySelectorAll(".camera-tile")].find(
+      (candidate) => candidate.dataset.camera === camera,
+    );
+    if (!tile) {
+      tile = document.createElement("div");
+      const canvas = document.createElement("canvas"),
+        tag = document.createElement("span");
+      tile.className = "camera-tile";
+      tile.dataset.camera = camera;
+      tag.textContent = camera;
+      tile.append(canvas, tag);
+    }
+    root.append(tile);
+  });
+  if (!cameras.length)
+    root.append(
       Object.assign(document.createElement("div"), {
         className: "empty",
         textContent: "No RGB cameras selected.",
       }),
     );
-  const root = $("camera-grid");
-  // This is intentionally the only replacement: old successful frames remain visible
-  // while the single in-flight frame work is running. A failed refresh also leaves
-  // that known-good frame in place instead of replacing it with a blank/error tile.
-  if (rendered || !root.querySelector('[data-loaded="true"]')) root.replaceChildren(fragment);
-  return rendered;
+  const count = Math.max(1, cameras.length),
+    columns = count === 1 ? 1 : count <= 4 ? 2 : 3,
+    rows = Math.max(1, Math.ceil(count / columns));
+  root.style.setProperty("--camera-columns", String(columns));
+  root.style.setProperty("--camera-rows", String(rows));
 }
 
-async function createFrameTile({ camera, generation, tick }) {
-  if (generation === undefined || tick === undefined)
-    return {
-      rendered: true,
-      tile: Object.assign(document.createElement("div"), {
-        className: "empty",
-        textContent: `${camera} · no indexed frame`,
-      }),
-    };
-  const tile = document.createElement("div"),
-    canvas = document.createElement("canvas"),
-    tag = document.createElement("span");
-  tile.className = "camera-tile";
-  tag.textContent = `${camera} · g${generation} t${tick}`;
-  tile.append(canvas, tag);
-  try {
-    const key = `${camera}/${generation}/${tick}`;
-    let blob = state.cache.get(key);
-    if (!blob) {
-      const query = new URLSearchParams({
-        camera,
-        generation: String(generation),
-        tick: String(tick),
-        mode: "at_or_before",
-      });
-      blob = await api(`/api/v1/frame?${query}`).then((response) => response.blob());
-      state.cache.set(key, blob);
-      if (state.cache.size > 20) state.cache.delete(state.cache.keys().next().value);
-    }
-    const image = await createImageBitmap(blob);
-    canvas.width = image.width;
-    canvas.height = image.height;
-    canvas.getContext("2d").drawImage(image, 0, 0);
-    image.close();
-    tile.dataset.loaded = "true";
-    return { tile, rendered: true };
-  } catch (error) {
-    tile.dataset.error = "true";
-    tag.textContent = `${camera} · ${error.message || "frame unavailable"}`;
-    return { tile, rendered: false };
+function frameKey({ camera, generation, tick }) {
+  return `${camera}/${generation}/${tick}`;
+}
+function touchCache(cache, key) {
+  const value = cache.get(key);
+  if (!value) return null;
+  cache.delete(key);
+  cache.set(key, value);
+  return value;
+}
+function trimBitmapCache() {
+  const limit = Math.min(
+    64 * 1024 * 1024,
+    Math.max(FRAME_CACHE_BYTES, state.visibleCameras.size * 5 * 1024 * 1024),
+  );
+  while (state.cacheBytes > limit && state.cache.size > 1) {
+    const [key, entry] = state.cache.entries().next().value;
+    state.cache.delete(key);
+    state.cacheBytes -= entry.bytes;
+    entry.bitmap.close();
   }
 }
+function trimBlobCache() {
+  while (state.blobCacheBytes > BLOB_CACHE_BYTES && state.blobCache.size > 1) {
+    const [key, entry] = state.blobCache.entries().next().value;
+    state.blobCache.delete(key);
+    state.blobCacheBytes -= entry.bytes;
+  }
+}
+function scheduleFrameFetch(task, priority) {
+  return new Promise((resolve, reject) => {
+    const job = { task, resolve, reject };
+    priority ? state.frameFetchQueue.unshift(job) : state.frameFetchQueue.push(job);
+    pumpFrameFetches();
+  });
+}
+function pumpFrameFetches() {
+  while (
+    state.frameFetchActive < FRAME_PREFETCH_CONCURRENCY &&
+    state.frameFetchQueue.length
+  ) {
+    const job = state.frameFetchQueue.shift();
+    state.frameFetchActive += 1;
+    Promise.resolve()
+      .then(job.task)
+      .then(job.resolve, job.reject)
+      .finally(() => {
+        state.frameFetchActive -= 1;
+        $("camera-grid").dataset.fetchActive = String(state.frameFetchActive);
+        pumpFrameFetches();
+      });
+  }
+  $("camera-grid").dataset.fetchActive = String(state.frameFetchActive);
+  $("camera-grid").dataset.fetchQueued = String(state.frameFetchQueue.length);
+}
+async function loadFrameBitmap(clock, priority = true) {
+  const key = frameKey(clock),
+    cached = touchCache(state.cache, key);
+  if (cached) {
+    state.cacheHits += 1;
+    return cached.bitmap;
+  }
+  if (state.framePromises.has(key)) return state.framePromises.get(key);
+  const operation = (async () => {
+    let blobEntry = touchCache(state.blobCache, key);
+    if (!blobEntry) {
+      const query = new URLSearchParams({
+        camera: clock.camera,
+        generation: String(clock.generation),
+        tick: String(clock.tick),
+        mode: "exact",
+      });
+      const blob = await scheduleFrameFetch(
+        () =>
+          api(`/api/v1/frame?${query}`, { cache: "default" }).then((response) =>
+            response.blob(),
+          ),
+        priority,
+      );
+      blobEntry = { blob, bytes: blob.size };
+      state.blobCache.set(key, blobEntry);
+      state.blobCacheBytes += blobEntry.bytes;
+      trimBlobCache();
+    }
+    const bitmap = await createImageBitmap(blobEntry.blob),
+      entry = { bitmap, bytes: bitmap.width * bitmap.height * 4 };
+    state.cache.set(key, entry);
+    state.cacheBytes += entry.bytes;
+    trimBitmapCache();
+    return bitmap;
+  })();
+  state.framePromises.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    state.framePromises.delete(key);
+  }
+}
+
+function presentCameraFrame(result) {
+  const tile = [...$("camera-grid").querySelectorAll(".camera-tile")].find(
+    (candidate) => candidate.dataset.camera === result.camera,
+  );
+  if (!tile || !result.bitmap) return;
+  const canvas = tile.querySelector("canvas"),
+    tag = tile.querySelector("span"),
+    bitmap = result.bitmap;
+  if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    canvas.dataset.sourceWidth = String(bitmap.width);
+    canvas.dataset.sourceHeight = String(bitmap.height);
+    canvas.setAttribute(
+      "aria-label",
+      `${result.camera} frame, ${bitmap.width} by ${bitmap.height}`,
+    );
+  }
+  canvas.getContext("2d", { alpha: false }).drawImage(bitmap, 0, 0);
+  canvas.dataset.actualGeneration = String(result.generation);
+  canvas.dataset.actualTick = String(result.tick);
+  canvas.dataset.actualRecordSequence = String(result.record_sequence);
+  tile.dataset.loaded = "true";
+  tag.title =
+    `generation ${result.generation}, tick ${result.tick}, record ${result.record_sequence}`;
+  state.presentedFrames += 1;
+  const root = $("camera-grid");
+  root.dataset.presentedFrames = String(state.presentedFrames);
+  root.dataset.frameCacheBytes = String(state.cacheBytes);
+  root.dataset.blobCacheBytes = String(state.blobCacheBytes);
+  root.dataset.cacheHits = String(state.cacheHits);
+  const now = performance.now(),
+    stats = state.presentationStats.get(result.camera) || {
+      count: 0,
+      last: null,
+      intervals: [],
+    };
+  if (stats.last !== null) stats.intervals.push(now - stats.last);
+  if (stats.intervals.length > 300) stats.intervals.shift();
+  stats.last = now;
+  stats.count += 1;
+  state.presentationStats.set(result.camera, stats);
+  if (result.camera === [...state.visibleCameras][0] && stats.intervals.length) {
+    const recent = stats.intervals.slice(-120),
+      average = recent.reduce((sum, value) => sum + value, 0) / recent.length,
+      ordered = [...recent].sort((left, right) => left - right),
+      p95 = ordered[Math.min(ordered.length - 1, Math.floor(ordered.length * 0.95))];
+    root.dataset.presentFps = String(1000 / average);
+    root.dataset.presentP95Ms = String(p95);
+    root.dataset.primaryPresentedFrames = String(stats.count);
+  }
+}
+
+function queueAdjacentFrames(clock) {
+  const clocks = state.cameraClocks.get(clock.camera) || [],
+    index = clocks.findIndex(
+      (item) => item.record_sequence === clock.record_sequence,
+    );
+  if (index < 0) return;
+  const count = state.visibleCameras.size > 2 ? 1 : FRAME_PREFETCH_COUNT;
+  clocks.slice(index + 1, index + 1 + count).forEach((item) => {
+    const candidate = { camera: clock.camera, ...item },
+      key = frameKey(candidate);
+    if (
+      state.cache.has(key) ||
+      state.framePromises.has(key) ||
+      state.prefetchQueued.has(key)
+    )
+      return;
+    state.prefetchQueued.add(key);
+    state.prefetchQueue.push(candidate);
+  });
+  pumpFramePrefetch();
+}
+
+function pumpFramePrefetch() {
+  while (
+    state.prefetchActive < FRAME_PREFETCH_CONCURRENCY &&
+    state.prefetchQueue.length
+  ) {
+    const clock = state.prefetchQueue.shift(),
+      key = frameKey(clock);
+    state.prefetchQueued.delete(key);
+    state.prefetchActive += 1;
+    loadFrameBitmap(clock, false)
+      .catch(() => {})
+      .finally(() => {
+        state.prefetchActive -= 1;
+        $("camera-grid").dataset.prefetchActive = String(state.prefetchActive);
+        pumpFramePrefetch();
+      });
+  }
+  $("camera-grid").dataset.prefetchActive = String(state.prefetchActive);
+  $("camera-grid").dataset.prefetchQueued = String(state.prefetchQueue.length);
+}
+
+function fitCameraCanvases() {
+  document.querySelectorAll("#camera-grid .camera-tile canvas").forEach((canvas) => {
+    const tile = canvas.closest(".camera-tile"),
+      sourceWidth = Number(canvas.dataset.sourceWidth),
+      sourceHeight = Number(canvas.dataset.sourceHeight),
+      availableWidth = tile?.clientWidth || 0,
+      availableHeight = tile?.clientHeight || 0;
+    if (!sourceWidth || !sourceHeight || !availableWidth || !availableHeight) return;
+    const scale = Math.min(availableWidth / sourceWidth, availableHeight / sourceHeight);
+    const width = Math.max(1, Math.floor(sourceWidth * scale));
+    const height = Math.max(1, Math.floor(sourceHeight * scale));
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    canvas.dataset.fit = "contain";
+    canvas.dataset.fitWidth = String(width);
+    canvas.dataset.fitHeight = String(height);
+    canvas.dataset.fitScale = String(scale);
+  });
+}
+
 function renderCurvePicker() {
   const picker = $("curve-picker"),
     entity =
@@ -721,11 +1482,25 @@ function renderCurvePicker() {
       (item) =>
         item.kind === "observation" &&
         item.entity_id === entity &&
+        state.selected.has(item.stream_id) &&
         item.path?.endsWith("robot.joint_position"),
     );
+  const available = new Set(candidates.map((item) => item.field));
+  state.selectedAxes = new Set(
+    [...state.selectedAxes].filter((field) => available.has(field)),
+  );
+  if (!state.selectedAxes.size && candidates[0])
+    state.selectedAxes.add(candidates[0].field);
   picker.replaceChildren();
-  candidates.forEach((item, index) =>
-    picker.add(new Option(item.label, item.field, index === 0, index === 0)),
+  candidates.forEach((item) =>
+    picker.add(
+      new Option(
+        item.label,
+        item.field,
+        state.selectedAxes.has(item.field),
+        state.selectedAxes.has(item.field),
+      ),
+    ),
   );
   state.selectedAxis = picker.selectedOptions[0]?.value || null;
 }
@@ -750,17 +1525,22 @@ async function refreshCurves() {
   state.curveAbort = new AbortController();
   const signal = state.curveAbort.signal,
     pixels = Math.max(16, Math.floor($("curve-canvas").clientWidth || 800)),
-    joint = state.workspace?.series?.find(
-      (item) => item.field === (state.selectedAxis || $("curve-picker").value),
-    );
+    selectedFields = state.selectedAxes.size
+      ? [...state.selectedAxes]
+      : [...$("curve-picker").selectedOptions].map((option) => option.value),
+    joints = selectedFields
+      .map((field) =>
+        state.workspace?.series?.find((item) => item.field === field),
+      )
+      .filter(Boolean);
   try {
-    const results = joint
-      ? [
-          await getJSON(
-            `/api/v1/joint-comparison?${new URLSearchParams({ entity: joint.entity_id, axis: joint.label, limit: "4000", pixels: String(pixels) })}`,
-          ),
-        ]
-      : [];
+    const results = await Promise.all(
+      joints.map((joint) =>
+        getJSON(
+          `/api/v1/joint-comparison?${new URLSearchParams({ entity: joint.entity_id, axis: joint.label, limit: "100000", pixels: String(pixels) })}`,
+        ),
+      ),
+    );
     if (!signal.aborted) {
       state.curveData = results;
       drawCurves();
@@ -774,87 +1554,288 @@ async function refreshCurves() {
     }
   }
 }
+function curveSeries() {
+  return state.curveData
+    .flatMap((series, seriesIndex) => {
+      const definitions =
+        series.schema === "fastsim-fsr-viewer-joint-comparison/1"
+          ? [
+              ["measured", "Measured"],
+              ["target", "Target"],
+              ["error", "Error"],
+            ]
+          : [["value", series.stream_id || "Value"]];
+      return definitions.map(([key, suffix], offset) => ({
+        id: `${series.axis || series.stream_id || "series"}:${key}`,
+        label:
+          series.schema === "fastsim-fsr-viewer-joint-comparison/1"
+            ? `${series.axis} ${suffix}`
+            : suffix,
+        unit: series.unit || "—",
+        color: COLORS[(seriesIndex * 3 + offset) % COLORS.length],
+        points: series.samples
+          .map((sample) => ({
+            x: itemValue(sample),
+            y: scalar(sample[key]),
+            generation: sample.generation,
+            tick: sample.tick,
+            sim_time_s: sample.sim_time_s,
+            record_sequence: sample.record_sequence,
+          }))
+          .filter((point) => Number.isFinite(point.x) && point.y !== null),
+      }));
+    })
+    .filter((item) => item.points.length);
+}
+function closestCurvePoint(points, target) {
+  let low = 0,
+    high = points.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (points[middle].x < target) low = middle + 1;
+    else high = middle;
+  }
+  const after = points[Math.min(points.length - 1, low)],
+    before = points[Math.max(0, low - 1)];
+  return Math.abs(after.x - target) < Math.abs(before.x - target)
+    ? after
+    : before;
+}
+function formatCurveValue(value, unit) {
+  return `${Number(value).toFixed(Math.abs(value) >= 100 ? 2 : 4)}${unit && unit !== "—" ? ` ${unit}` : ""}`;
+}
+function renderCurveLegend(data, reference = state.cursor) {
+  const root = $("curve-legend");
+  root.replaceChildren();
+  data.forEach((series) => {
+    const point = closestCurvePoint(series.points, reference),
+      item = document.createElement("span");
+    item.style.setProperty("--swatch", series.color);
+    item.textContent = `${series.label}  ${formatCurveValue(point.y, series.unit)}`;
+    item.title = series.id;
+    root.append(item);
+  });
+}
+function updateCurveTooltip(data, hover) {
+  const tooltip = $("curve-tooltip");
+  if (!hover || !data.length) {
+    tooltip.hidden = true;
+    return;
+  }
+  const points = data.map((series) => ({
+      series,
+      point: closestCurvePoint(series.points, hover.axisValue),
+    })),
+    clock = points[0]?.point;
+  tooltip.replaceChildren();
+  const heading = document.createElement("strong");
+  heading.textContent =
+    `${Number.isFinite(clock?.sim_time_s) ? `${clock.sim_time_s.toFixed(3)} s` : "time —"} · G${clock?.generation ?? "—"}/F${clock?.tick ?? "—"}`;
+  tooltip.append(heading);
+  points.forEach(({ series, point }) => {
+    const line = document.createElement("span");
+    line.style.setProperty("--swatch", series.color);
+    line.textContent = `${series.label}: ${formatCurveValue(point.y, series.unit)}`;
+    tooltip.append(line);
+  });
+  const panel = $("curve-panel"),
+    left = Math.max(8, Math.min(panel.clientWidth - 230, hover.panelX + 12)),
+    top = Math.max(42, Math.min(panel.clientHeight - 120, hover.panelY + 12));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+  tooltip.hidden = false;
+}
 function drawCurves() {
   const canvas = $("curve-canvas");
   if (!canvas) return;
-  const width = Math.max(320, canvas.clientWidth || 800),
-    height = 180,
-    ratio = devicePixelRatio || 1;
-  canvas.width = width * ratio;
-  canvas.height = height * ratio;
-  canvas.style.height = `${height}px`;
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#181818";
-  ctx.fillRect(0, 0, width, height);
-  const data = state.curveData
-    .flatMap((series, index) =>
-      series.schema === "fastsim-fsr-viewer-joint-comparison/1"
-        ? ["measured", "target", "error"].map((key, offset) => ({
-            series: { ...series, stream_id: `${series.axis} ${key}` },
-            index: index * 3 + offset,
-            points: series.samples
-              .map((sample) => ({
-                x: Number.isFinite(sample.sim_time_s)
-                  ? sample.sim_time_s
-                  : sample.tick,
-                y: scalar(sample[key]),
-              }))
-              .filter((point) => point.y !== null),
-          }))
-        : {
-            series,
-            index,
-            points: series.samples
-              .map((sample) => ({
-                x: Number.isFinite(sample.sim_time_s)
-                  ? sample.sim_time_s
-                  : sample.tick,
-                y: scalar(sample.value),
-              }))
-              .filter((point) => point.y !== null),
-          },
-    )
-    .filter((item) => item.points.length);
-  const all = data.flatMap((item) => item.points);
-  if (!all.length) {
-    $("curve-legend").textContent =
-      "No compatible numeric samples are available at this selection.";
+  if ($("curve-panel").hidden) {
+    $("curve-tooltip").hidden = true;
     return;
   }
-  const minX = Math.min(...all.map((point) => point.x)),
-    maxX = Math.max(...all.map((point) => point.x)),
-    minY = Math.min(...all.map((point) => point.y)),
-    maxY = Math.max(...all.map((point) => point.y)),
-    spanX = Math.max(0.000001, maxX - minX),
-    spanY = Math.max(0.000001, maxY - minY);
-  ctx.strokeStyle = "#343434";
-  ctx.strokeRect(0.5, 0.5, width - 1, height - 1);
-  data.forEach(({ series, index, points }) => {
-    ctx.strokeStyle = COLORS[index % COLORS.length];
+  const width = Math.max(320, canvas.clientWidth || 800),
+    height = Math.max(180, canvas.clientHeight || 260),
+    ratio = devicePixelRatio || 1,
+    margin = { left: 70, right: 16, top: 16, bottom: 40 },
+    plotWidth = Math.max(1, width - margin.left - margin.right),
+    plotHeight = Math.max(1, height - margin.top - margin.bottom),
+    ctx = canvas.getContext("2d"),
+    data = curveSeries(),
+    a = axis();
+  if (canvas.width !== width * ratio) canvas.width = width * ratio;
+  if (canvas.height !== height * ratio) canvas.height = height * ratio;
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.fillStyle = "#18191c";
+  ctx.fillRect(0, 0, width, height);
+  if (!data.length) {
+    $("curve-legend").textContent =
+      "No compatible numeric samples are available at this selection.";
+    $("curve-tooltip").hidden = true;
+    state.curveLayout = null;
+    return;
+  }
+  const visible = data
+      .flatMap((series) => series.points)
+      .filter((point) => point.x >= a.start && point.x <= a.end),
+    values = (visible.length ? visible : data.flatMap((series) => series.points)).map(
+      (point) => point.y,
+    ),
+    rawMinY = Math.min(...values),
+    rawMaxY = Math.max(...values),
+    paddingY = Math.max((rawMaxY - rawMinY) * 0.08, 0.001),
+    minY = rawMinY - paddingY,
+    maxY = rawMaxY + paddingY,
+    spanY = Math.max(maxY - minY, 0.000001),
+    mapX = (value) =>
+      margin.left + ((value - a.start) / Math.max(a.shown, Number.EPSILON)) * plotWidth,
+    mapY = (value) => margin.top + (1 - (value - minY) / spanY) * plotHeight,
+    xTicks = scaleTicks(a, plotWidth),
+    yStep = niceScaleStep(spanY, Math.max(2, Math.floor(plotHeight / 48)), false),
+    yTicks = [];
+  for (
+    let value = Math.ceil(minY / yStep) * yStep;
+    value <= maxY + yStep * 0.0001;
+    value += yStep
+  )
+    yTicks.push(value);
+
+  ctx.font = '10px "DejaVu Sans Mono", monospace';
+  ctx.lineWidth = 1;
+  xTicks.values.forEach((value) => {
+    const x = mapX(value);
+    ctx.strokeStyle = "#303238";
+    ctx.beginPath();
+    ctx.moveTo(x, margin.top);
+    ctx.lineTo(x, height - margin.bottom);
+    ctx.stroke();
+    ctx.fillStyle = "#a8adb6";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    ctx.fillText(
+      axisTickText(value, xTicks.step),
+      x,
+      height - margin.bottom + 7,
+    );
+  });
+  yTicks.forEach((value) => {
+    const y = mapY(value);
+    ctx.strokeStyle = "#303238";
+    ctx.beginPath();
+    ctx.moveTo(margin.left, y);
+    ctx.lineTo(width - margin.right, y);
+    ctx.stroke();
+    ctx.fillStyle = "#a8adb6";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(Number(value).toPrecision(4), margin.left - 7, y);
+  });
+  ctx.strokeStyle = "#5a5d64";
+  ctx.strokeRect(margin.left + 0.5, margin.top + 0.5, plotWidth, plotHeight);
+  data.forEach((series) => {
+    ctx.strokeStyle = series.color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    let started = false;
+    series.points.forEach((point) => {
+      if (point.x < a.start || point.x > a.end) return;
+      const x = mapX(point.x),
+        y = mapY(point.y);
+      started ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+      started = true;
+    });
+    if (started) ctx.stroke();
+  });
+  const cursorX = mapX(state.cursor);
+  if (cursorX >= margin.left && cursorX <= width - margin.right) {
+    ctx.strokeStyle = "#ff4d4f";
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    points.forEach((point, position) => {
-      const x = ((point.x - minX) / spanX) * (width - 1),
-        y = height - 1 - ((point.y - minY) / spanY) * (height - 1);
-      position ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
-    });
-    ctx.stroke();
-  });
-  const x = ((state.cursor - minX) / spanX) * (width - 1);
-  if (x >= 0 && x <= width) {
-    ctx.strokeStyle = "#f8fafc";
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
+    ctx.moveTo(cursorX, margin.top);
+    ctx.lineTo(cursorX, height - margin.bottom);
     ctx.stroke();
   }
-  $("curve-legend").textContent = data
-    .map(
-      ({ series, index }) =>
-        `${COLORS[index % COLORS.length]} ${series.stream_id}`,
-    )
-    .join("  ·  ");
+  if (state.curveHover) {
+    const hoverX = mapX(state.curveHover.axisValue);
+    ctx.strokeStyle = "#e5e7eb";
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(hoverX, margin.top);
+    ctx.lineTo(hoverX, height - margin.bottom);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    data.forEach((series) => {
+      const point = closestCurvePoint(series.points, state.curveHover.axisValue);
+      ctx.fillStyle = series.color;
+      ctx.strokeStyle = "#fff";
+      ctx.beginPath();
+      ctx.arc(mapX(point.x), mapY(point.y), 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    });
+  }
+  const units = [...new Set(data.map((series) => series.unit).filter((unit) => unit !== "—"))];
+  ctx.fillStyle = "#c5c9d0";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  ctx.fillText(
+    state.axisMode === "frame_id" ? "Frame ID" : "Simulation time (s)",
+    margin.left + plotWidth / 2,
+    height - 2,
+  );
+  ctx.save();
+  ctx.translate(12, margin.top + plotHeight / 2);
+  ctx.rotate(-Math.PI / 2);
+  ctx.fillText(units.length === 1 ? `Value (${units[0]})` : "Value", 0, 0);
+  ctx.restore();
+  canvas.dataset.axis = state.axisMode;
+  canvas.dataset.xLabel =
+    state.axisMode === "frame_id" ? "Frame ID" : "Simulation time (s)";
+  canvas.dataset.yLabel =
+    units.length === 1 ? `Value (${units[0]})` : "Value";
+  canvas.dataset.series = JSON.stringify(data.map((series) => series.label));
+  state.curveLayout = { margin, width, height, plotWidth, a };
+  renderCurveLegend(data, state.curveHover?.axisValue ?? state.cursor);
+  updateCurveTooltip(data, state.curveHover);
+}
+function scheduleCurveDraw() {
+  if (state.curveHoverFrame) return;
+  state.curveHoverFrame = requestAnimationFrame(() => {
+    state.curveHoverFrame = null;
+    drawCurves();
+  });
+}
+function curvePointerMove(event) {
+  const layout = state.curveLayout;
+  if (!layout) return;
+  const canvas = $("curve-canvas"),
+    rect = canvas.getBoundingClientRect(),
+    panelRect = $("curve-panel").getBoundingClientRect(),
+    x = event.clientX - rect.left,
+    y = event.clientY - rect.top,
+    plotLeft = layout.margin.left,
+    plotRight = layout.width - layout.margin.right,
+    plotBottom = layout.height - layout.margin.bottom;
+  if (
+    x < plotLeft ||
+    x > plotRight ||
+    y < layout.margin.top ||
+    y > plotBottom
+  ) {
+    state.curveHover = null;
+  } else {
+    state.curveHover = {
+      axisValue:
+        layout.a.start +
+        ((x - plotLeft) / Math.max(1, layout.plotWidth)) * layout.a.shown,
+      panelX: event.clientX - panelRect.left,
+      panelY: event.clientY - panelRect.top,
+    };
+  }
+  scheduleCurveDraw();
+}
+function clearCurveHover() {
+  if (!state.curveHover) return;
+  state.curveHover = null;
+  scheduleCurveDraw();
 }
 function playbackBounds() {
   const a = axis(),
@@ -880,6 +1861,24 @@ function valueAtOrBefore(values, target) {
   }
   return values[Math.max(0, low - 1)];
 }
+function playbackUnitsPerSecond() {
+  if (state.axisMode !== "frame_id") return 1;
+  const primary = [...state.visibleCameras][0],
+    timed = (primary ? state.cameraClocks.get(primary) || [] : state.timeline).filter(
+    (item) => Number.isFinite(item.sim_time_s) && Number.isFinite(item.tick),
+  );
+  if (timed.length < 2) return 1;
+  const first = timed[0],
+    last = timed.at(-1),
+    timeSpan = itemValue(last, "sim_time") - itemValue(first, "sim_time");
+  return timeSpan > 0
+    ? Math.max(
+        1,
+        (itemValue(last, "frame_id") - itemValue(first, "frame_id")) /
+          timeSpan,
+      )
+    : 1;
+}
 function togglePlayback() {
   if (state.playing) {
     stopPlayback();
@@ -887,8 +1886,9 @@ function togglePlayback() {
   }
   const bounds = playbackBounds(),
     rate = Number($("play-rate").value) || 1,
-    values = [...new Set(state.timeline.map(itemValue))].sort((a, b) => a - b);
-  if (!values.length) return;
+    unitsPerSecond = playbackUnitsPerSecond(),
+    initialValues = playbackValues();
+  if (!initialValues.length) return;
   state.playing = true;
   state.playbackStart = performance.now();
   state.playbackOrigin = Math.max(
@@ -900,7 +1900,8 @@ function togglePlayback() {
   const advance = (now) => {
     if (!state.playing) return;
     let target =
-      state.playbackOrigin + ((now - state.playbackStart) / 1000) * rate;
+      state.playbackOrigin +
+      ((now - state.playbackStart) / 1000) * rate * unitsPerSecond;
     if (target > bounds.out) {
       if (!bounds.loop) {
         setCursor(bounds.out);
@@ -912,7 +1913,8 @@ function togglePlayback() {
       state.playbackOrigin = target;
       state.playbackStart = now;
     }
-    if (now - state.playbackPaint >= 66) {
+    if (now - state.playbackPaint >= 32) {
+      const values = playbackValues();
       setCursor(valueAtOrBefore(values, target));
       state.playbackPaint = now;
     }
@@ -920,97 +1922,195 @@ function togglePlayback() {
   };
   state.playTimer = requestAnimationFrame(advance);
 }
-function downloadSelection(format) {
-  const stream =
-    [...$("curve-picker").selectedOptions][0]?.value || [...state.selected][0];
-  if (!stream) {
-    toast("Select one stream before exporting.");
-    return;
-  }
-  const query = new URLSearchParams({ format, stream, limit: "2000" });
-  if (state.range) {
-    query.set("start_time", String(state.range.in));
-    query.set("end_time", String(state.range.out));
-  }
-  api(`/api/v1/export?${query}`)
-    .then((response) => response.blob())
-    .then((blob) => {
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = `fsr-selection.${format}`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 0);
-      toast(`${format.toUpperCase()} selection downloaded.`);
-    })
-    .catch(showError);
+function triggerDownload(blob, filename) {
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 0);
 }
-function downloadCameraMp4() {
-  const camera = [...state.visibleCameras][0] || state.cameras[0]?.camera;
-  if (!camera) {
-    toast("Select an RGB camera before exporting MP4.");
-    return;
-  }
-  const request = { format: "mp4", camera, limit: 2000 };
-  if (state.range)
-    Object.assign(request, {
-      start_time: state.range.in,
-      end_time: state.range.out,
-    });
-  toast("Queued atomic MP4 export…");
-  createExportJob(api, request)
-    .then((job) =>
-      waitForExportJob(api, job, {
-        onProgress: (next) =>
-          toast(`MP4 export ${Math.round(next.progress * 100)}%`),
-      }),
-    )
-    .then((job) => api(`/api/v1/export-jobs/${job.id}/download`))
-    .then((response) => response.blob())
-    .then((blob) => {
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = `${camera}.mp4`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 0);
-      toast("MP4 selection downloaded.");
-    })
-    .catch(showError);
+
+function applyExportRange(target, range) {
+  if (range) Object.assign(target, canonicalExportRange(range));
+  return target;
 }
-function downloadJob(format) {
-  const streams = [...state.selected];
-  if (!streams.length)
-    return toast("Select at least one stream before exporting.");
-  const request = { format, streams, limit: 2000 };
-  if (state.range)
-    Object.assign(request, {
-      start_time: state.range.in,
-      end_time: state.range.out,
+
+function canonicalExportRange(range) {
+  const first = nearestItemFor(range.in),
+    last = nearestItemFor(range.out);
+  if (!first || !last) throw new Error("The selected range has no records.");
+  return {
+    start_sequence: Math.min(first.record_sequence, last.record_sequence),
+    end_sequence: Math.max(first.record_sequence, last.record_sequence),
+  };
+}
+
+async function downloadSelection(format, { stream, limit, range }) {
+  const query = new URLSearchParams({ format, stream, limit: String(limit) });
+  if (range)
+    Object.entries(canonicalExportRange(range)).forEach(([key, value]) =>
+      query.set(key, String(value)),
+    );
+  const blob = await api(`/api/v1/export?${query}`).then((response) => response.blob());
+  triggerDownload(blob, `fsr-selection.${format}`);
+  toast(`${format.toUpperCase()} downloaded.`);
+}
+
+async function downloadCameraMp4({ camera, fps, limit, range }) {
+  const request = applyExportRange({ format: "mp4", camera, fps, limit }, range);
+  toast("MP4 export queued");
+  const completed = await createExportJob(api, request).then((job) =>
+    waitForExportJob(api, job, {
+      onProgress: (next) => toast(`MP4 ${Math.round(next.progress * 100)}%`),
+    }),
+  );
+  const blob = await api(`/api/v1/export-jobs/${completed.id}/download`).then((response) => response.blob());
+  triggerDownload(blob, `${camera}.mp4`);
+  toast("MP4 downloaded.");
+}
+
+async function downloadJob(format, { streams, limit, range }) {
+  const request = applyExportRange({ format, streams, limit }, range);
+  toast(`${format.toUpperCase()} export queued`);
+  const completed = await createExportJob(api, request).then((job) =>
+    waitForExportJob(api, job, {
+      onProgress: (next) => toast(`${format.toUpperCase()} ${Math.round(next.progress * 100)}%`),
+    }),
+  );
+  const blob = await api(`/api/v1/export-jobs/${completed.id}/download`).then((response) => response.blob());
+  triggerDownload(blob, `fsr-selection.${format === "fsr" ? "fsr" : "zip"}`);
+  toast(`${format.toUpperCase()} downloaded.`);
+}
+
+function populateExportOptions() {
+  const stream = $("export-stream"),
+    streams = $("export-streams"),
+    camera = $("export-camera");
+  stream.replaceChildren();
+  streams.replaceChildren();
+  camera.replaceChildren();
+  state.streams.forEach((item, index) => {
+    stream.add(new Option(item.stream_id, item.stream_id, index === 0, index === 0));
+    streams.add(
+      new Option(
+        item.stream_id,
+        item.stream_id,
+        state.selected.has(item.stream_id),
+        state.selected.has(item.stream_id),
+      ),
+    );
+  });
+  state.cameras.forEach((item, index) =>
+    camera.add(new Option(item.camera, item.camera, index === 0, index === 0)),
+  );
+}
+
+function updateExportForm() {
+  const format = $("export-format").value,
+    selection = $("export-range").querySelector('option[value="selection"]'),
+    single = format === "jsonl" || format === "csv",
+    multi = format === "fsr" || format === "bundle",
+    video = format === "mp4";
+  selection.disabled = !state.range;
+  if (!state.range && $("export-range").value === "selection") $("export-range").value = "all";
+  $("export-single-field").hidden = !single;
+  $("export-multi-field").hidden = !multi;
+  $("export-camera-field").hidden = !video;
+  $("export-fps-field").hidden = !video;
+  $("export-note").textContent = video
+    ? "MP4 exports one camera."
+    : multi
+      ? "Choose up to 64 streams."
+      : "Choose one stream.";
+}
+
+function openExportDialog() {
+  populateExportOptions();
+  $("export-range").value = state.range ? "selection" : "all";
+  updateExportForm();
+  $("export-dialog").showModal();
+}
+
+function closeExportDialog() {
+  if ($("export-dialog").open) $("export-dialog").close();
+}
+
+async function submitExport(event) {
+  event.preventDefault();
+  const format = $("export-format").value,
+    limit = Number($("export-limit").value),
+    range = $("export-range").value === "selection" ? state.range : null;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100000)
+    return toast("Record limit must be between 1 and 100000.");
+  if ($("export-range").value === "selection" && !range)
+    return toast("Create a timeline selection first.");
+  closeExportDialog();
+  try {
+    if (format === "jsonl" || format === "csv") {
+      const stream = $("export-stream").value;
+      if (!stream) throw new Error("Select a stream.");
+      await downloadSelection(format, { stream, limit, range });
+      return;
+    }
+    if (format === "mp4") {
+      const camera = $("export-camera").value,
+        fps = Number($("export-fps").value);
+      if (!camera) throw new Error("Select a camera.");
+      if (!Number.isFinite(fps) || fps <= 0 || fps > 240)
+        throw new Error("Frame rate must be in (0, 240].");
+      await downloadCameraMp4({ camera, fps, limit, range });
+      return;
+    }
+    const streams = [...$("export-streams").selectedOptions].map((option) => option.value);
+    if (!streams.length) throw new Error("Select at least one stream.");
+    if (streams.length > 64) throw new Error("Select no more than 64 streams.");
+    await downloadJob(format, { streams, limit, range });
+  } catch (error) {
+    showError(error);
+  }
+}
+
+function activateTab(tab) {
+  const list = tab.closest('[role="tablist"]');
+  if (!list) return;
+  list.querySelectorAll(':scope > [role="tab"]').forEach((candidate) => {
+    const active = candidate === tab,
+      panel = $(candidate.getAttribute("aria-controls"));
+    candidate.setAttribute("aria-selected", String(active));
+    candidate.tabIndex = active ? 0 : -1;
+    if (panel) panel.hidden = !active;
+  });
+  requestAnimationFrame(() => {
+    fitCameraCanvases();
+    drawCurves();
+  });
+  if (tab.id === "view-tab-curves" && !state.curveData.length)
+    refreshCurves().catch(showError);
+}
+
+function installTabs() {
+  document.querySelectorAll('[role="tablist"]').forEach((list) => {
+    const tabs = [...list.querySelectorAll(':scope > [role="tab"]')];
+    tabs.forEach((tab) => {
+      tab.tabIndex = tab.getAttribute("aria-selected") === "true" ? 0 : -1;
+      tab.addEventListener("click", () => activateTab(tab));
+      tab.addEventListener("keydown", (event) => {
+        const index = tabs.indexOf(tab);
+        let next = null;
+        if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
+        else if (event.key === "ArrowLeft") next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === "Home") next = tabs[0];
+        else if (event.key === "End") next = tabs.at(-1);
+        if (!next) return;
+        event.preventDefault();
+        activateTab(next);
+        next.focus();
+      });
     });
-  toast(`Queued ${format.toUpperCase()} export…`);
-  createExportJob(api, request)
-    .then((job) =>
-      waitForExportJob(api, job, {
-        onProgress: (next) =>
-          toast(
-            `${format.toUpperCase()} export ${Math.round(next.progress * 100)}%`,
-          ),
-      }),
-    )
-    .then((job) => api(`/api/v1/export-jobs/${job.id}/download`))
-    .then((response) => response.blob())
-    .then((blob) => {
-      const link = document.createElement("a");
-      link.href = URL.createObjectURL(blob);
-      link.download = `fsr-selection.${format === "fsr" ? "fsr" : "zip"}`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(link.href), 0);
-    })
-    .catch(showError);
+  });
 }
 function frameStep(delta) {
-  const values = [...new Set(state.timeline.map(itemValue))].sort(
-      (a, b) => a - b,
-    ),
+  const values = playbackValues(),
     at = values.findIndex((value) => value >= state.cursor);
   if (values.length)
     setCursor(
@@ -1024,6 +2124,13 @@ function frameStep(delta) {
         )
       ],
     );
+}
+function playbackValues() {
+  const primary = [...state.visibleCameras][0],
+    clocks = primary ? state.cameraClocks.get(primary) || [] : state.timeline;
+  return [...new Set(clocks.map(itemValue).filter(Number.isFinite))].sort(
+    (a, b) => a - b,
+  );
 }
 function formatBytes(bytes) {
   const units = ["B", "KiB", "MiB", "GiB"],
@@ -1144,14 +2251,6 @@ function installSplitters() {
       keyDelta: (key, step) => (key === "ArrowLeft" ? step : key === "ArrowRight" ? -step : 0),
     }),
     installSplitter({
-      id: "camera-splitter",
-      variable: "--camera-height",
-      fallback: 320,
-      bounds: () => [250, Math.max(250, $("viewport-stack").clientHeight - 166)],
-      fromPointer: (event) => event.clientY - $("viewport-stack").getBoundingClientRect().top,
-      keyDelta: (key, step) => (key === "ArrowDown" ? step : key === "ArrowUp" ? -step : 0),
-    }),
-    installSplitter({
       id: "timeline-splitter",
       variable: "--timeline-height",
       fallback: 315,
@@ -1173,14 +2272,48 @@ function installTimelineScrollSync() {
   timeline.addEventListener("scroll", () => mirror(timeline, headers), { passive: true });
 }
 
+function installTimelineZoomGestures() {
+  [$("timeline-ruler"), $("timeline-overlay")].forEach((canvas) =>
+    canvas.addEventListener(
+      "wheel",
+      (event) => {
+        if (event.ctrlKey || event.metaKey || event.altKey) {
+          event.preventDefault();
+          const rect = canvas.getBoundingClientRect(),
+            anchor = valueFor(
+              event.clientX - rect.left,
+              $("timeline").clientWidth,
+              axis(),
+            ),
+            factor = Math.exp(-event.deltaY * 0.0025);
+          setTimelineZoom(state.zoom * factor, anchor);
+          return;
+        }
+        if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+          event.preventDefault();
+          const delta = event.deltaX || event.deltaY;
+          panTimeline(delta / Math.max(240, canvas.clientWidth));
+        }
+      },
+      { passive: false },
+    ),
+  );
+}
+
 const refreshLayoutBounds = installSplitters();
+installTabs();
 installTimelineScrollSync();
+installTimelineZoomGestures();
 $("stream-filter").oninput = renderStreams;
 $("select-all").onclick = () => {
-  const all = state.selected.size !== state.streams.length;
   state.selected.clear();
-  if (all)
-    state.streams.forEach((stream) => state.selected.add(stream.stream_id));
+  state.streams.forEach((stream) => state.selected.add(stream.stream_id));
+  renderStreams();
+  renderCurvePicker();
+  refreshTimeline().then(refreshCurves).catch(showError);
+};
+$("select-none").onclick = () => {
+  state.selected.clear();
   renderStreams();
   renderCurvePicker();
   refreshTimeline().then(refreshCurves).catch(showError);
@@ -1203,31 +2336,43 @@ $("camera-single").onclick = () => {
   renderCameraPicker();
   requestFrames();
 };
-$("timeline").addEventListener("pointerdown", pointerDown);
-$("timeline").addEventListener("pointermove", pointerMove);
-$("timeline").addEventListener("pointerup", pointerUp);
+[$("timeline-ruler"), $("timeline-overlay")].forEach((canvas) => {
+  canvas.addEventListener("pointerdown", pointerDown);
+  canvas.addEventListener("pointermove", pointerMove);
+  canvas.addEventListener("pointerup", pointerUp);
+  canvas.addEventListener("pointercancel", pointerUp);
+});
 $("prev-frame").onclick = () => frameStep(-1);
 $("next-frame").onclick = () => frameStep(1);
 $("jump-in").onclick = () => state.range && setCursor(state.range.in);
 $("jump-out").onclick = () => state.range && setCursor(state.range.out);
+$("set-in").onclick = () => setRangeBoundary("in");
+$("set-out").onclick = () => setRangeBoundary("out");
 $("select-range").onclick = () => {
   const a = axis();
   state.range = { in: a.min, out: a.max };
-  pointerUp();
+  updateSelectionReadouts();
+  drawTimeline();
 };
 $("clear-range").onclick = () => {
   state.range = null;
-  pointerUp();
-};
-$("zoom-in").onclick = () => {
-  state.zoom = Math.min(64, state.zoom * 1.5);
+  updateSelectionReadouts();
   drawTimeline();
 };
-$("zoom-out").onclick = () => {
-  state.zoom = Math.max(1, state.zoom / 1.5);
-  drawTimeline();
-};
+$("zoom-in").onclick = () => setTimelineZoom(state.zoom * 1.5);
+$("zoom-out").onclick = () => setTimelineZoom(state.zoom / 1.5);
+$("zoom-fit").onclick = () => setTimelineZoom(1, axis().min);
+$("timeline-zoom").oninput = (event) =>
+  setTimelineZoom(Number(event.target.value));
+$("axis-mode").onchange = (event) => changeAxisMode(event.target.value);
 $("play").onclick = togglePlayback;
+$("play-selection").onclick = () => {
+  if (!state.range) return;
+  stopPlayback();
+  $("play-mode").value = "selection";
+  setCursor(state.range.in);
+  togglePlayback();
+};
 $("play-mode").onchange = () => {
   if (state.playing) {
     stopPlayback();
@@ -1240,19 +2385,47 @@ $("play-rate").onchange = () => {
     togglePlayback();
   }
 };
+document.addEventListener("keydown", (event) => {
+  const target = event.target;
+  if (
+    event.defaultPrevented ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.altKey ||
+    target instanceof HTMLInputElement ||
+    target instanceof HTMLSelectElement ||
+    target instanceof HTMLTextAreaElement ||
+    target instanceof HTMLButtonElement ||
+    target?.isContentEditable
+  )
+    return;
+  if (event.key.toLowerCase() === "i") setRangeBoundary("in");
+  else if (event.key.toLowerCase() === "o") setRangeBoundary("out");
+  else return;
+  event.preventDefault();
+});
 $("curve-picker").onchange = (event) => {
+  state.selectedAxes = new Set(
+    [...event.target.selectedOptions].map((option) => option.value),
+  );
   state.selectedAxis = event.target.value;
   refreshCurves().catch(showError);
 };
+$("curve-canvas").addEventListener("pointermove", curvePointerMove);
+$("curve-canvas").addEventListener("pointerleave", clearCurveHover);
 $("curve-fit").onclick = () => {
-  state.zoom = 1;
+  setTimelineZoom(1, axis().min);
   drawCurves();
 };
-$("export-json").onclick = () => downloadSelection("jsonl");
-$("export-csv").onclick = () => downloadSelection("csv");
-$("export-fsr").onclick = () => downloadJob("fsr");
-$("export-bundle").onclick = () => downloadJob("bundle");
-$("export-mp4").onclick = downloadCameraMp4;
+$("export-open").onclick = openExportDialog;
+$("export-close").onclick = closeExportDialog;
+$("export-cancel").onclick = closeExportDialog;
+$("export-format").onchange = updateExportForm;
+$("export-range").onchange = updateExportForm;
+$("export-form").onsubmit = submitExport;
+$("export-dialog").addEventListener("click", (event) => {
+  if (event.target === $("export-dialog")) closeExportDialog();
+});
 $("exit").onclick = async () => {
   stopPlayback();
   try {
@@ -1266,9 +2439,11 @@ window.onresize = () => {
   drawTimeline();
   renderTrackHeaders();
   drawCurves();
+  fitCameraCanvases();
 };
+new ResizeObserver(fitCameraCanvases).observe($("camera-grid"));
 boot().catch((error) => {
   $("health").className = "health error";
-  $("health").lastChild.textContent = "Open failed";
+  $("health").textContent = "Open failed";
   showError(error);
 });

@@ -41,7 +41,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a4` pins official Replay `0.2.10`, the release aligned with FastSim Core
+Viewer `0.1.0a5` pins official Replay `0.2.10`, the release aligned with FastSim Core
 `0.1.0a12`. The Viewer installs only Replay's SDK-free offline dependency surface; it
 does not install FastSim Core or a simulator backend. Replay 0.2.10 supports the
 pinned FSR 0.2.0 offline-reader contract.
@@ -79,6 +79,11 @@ The explicit equivalent is:
 ```bash
 fsr_viewer serve ./records/run.fsr
 ```
+
+To select a playback/export interval, drag the red playhead, press **Set In** (or
+`I`), move it again, and press **Set Out** (or `O`). The blue In/Out handles remain
+directly draggable, and **Play range** plays only that interval. Selecting a data
+point opens its record details without moving the playhead or interval.
 
 To enable Linux double-click opening for the current user, run this once:
 
@@ -159,6 +164,7 @@ is not sent to the server by the browser.
 | `GET /api/v1/inspect` | Integrity, manifest, stream and gap summary |
 | `GET /api/v1/streams` | Indexed stream descriptors and counts |
 | `GET /api/v1/timeline` | Stream/kind/generation/tick/time range page |
+| `GET /api/v1/timeline-overview` | Bounded whole-recording overview and generation-aware time/frame domain |
 | `GET /api/v1/record` | One typed non-media record |
 | `GET /api/v1/series` | Numeric values for a bounded range |
 | `GET /api/v1/cameras` | Camera aliases and stream roles |
@@ -225,11 +231,22 @@ fixtures exercise hostile inputs, gap behavior, multi-robot/non-Panda axis namin
 and deterministic cancelled export cleanup; they are not performance evidence.
 
 The Workbench is a local desktop-style view: manifest-backed hierarchy and arbitrary
-declared entity axes, target/measured/error joint curves, multi-camera selection,
-In/Out timeline selection with loop playback, and background FSR subset, Bundle and
-MP4 exports. Jobs are bounded, write private `.part` files, atomically publish only
-on success, expire, and reject downloads after cancellation. The Viewer does not yet
-provide two-recording comparison, browser drag/drop, or resumable/persistent jobs.
+declared entity axes, target/measured/error joint curves with units and point hover,
+multi-camera selection, a zoomable simulation-time or Frame-ID timeline, draggable
+playhead, In/Out range playback, and background FSR subset, Bundle and MP4 exports.
+Data-channel checkboxes only change Timeline/Curves visibility; they never remove data
+from the FSR or silently change export input.
+
+Playback uses a persistent canvas, exact RGB clocks, latest-wins presentation,
+bounded concurrent fetches, ahead prefetch, and byte-bounded decoded-frame and Blob
+LRU caches. Frame responses are private and immutable so the browser may reuse them
+after the page cache evicts an item. This boundary is compatible with a future
+signed-URL/CDN transport, but this release does not claim a shared CDN, offline cache,
+or segmented cloud media service.
+
+Jobs are bounded, write private `.part` files, atomically publish only on success,
+expire, and reject downloads after cancellation. The Viewer does not yet provide
+two-recording comparison, browser drag/drop, or resumable/persistent jobs.
 
 The following remain release gates rather than completed claims:
 

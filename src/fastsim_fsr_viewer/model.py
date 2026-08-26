@@ -14,6 +14,7 @@ class ViewerLimits:
 
     max_file_bytes: int = 1 << 40
     max_page_records: int = 2_000
+    max_timeline_points: int = 20_000
     max_decode_records: int = 100_000
     max_export_records: int = 100_000
     max_export_bytes: int = 512 << 20
@@ -44,6 +45,8 @@ class RangeQuery:
     end_tick: int | None = None
     start_sim_time_s: float | None = None
     end_sim_time_s: float | None = None
+    start_record_sequence: int | None = None
+    end_record_sequence: int | None = None
     after_record_sequence: int | None = None
 
     def __post_init__(self) -> None:
@@ -53,7 +56,14 @@ class RangeQuery:
             raise ValueError("tick and simulation-time ranges are mutually exclusive")
         if (tick_used or time_used) and self.generation is None:
             raise ValueError("generation is required for tick or simulation-time ranges")
-        for name in ("generation", "start_tick", "end_tick", "after_record_sequence"):
+        for name in (
+            "generation",
+            "start_tick",
+            "end_tick",
+            "start_record_sequence",
+            "end_record_sequence",
+            "after_record_sequence",
+        ):
             value = getattr(self, name)
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError(f"{name} must be a non-negative exact integer or None")
@@ -64,6 +74,12 @@ class RangeQuery:
         if self.start_tick is not None and self.end_tick is not None and self.start_tick > self.end_tick:
             raise ValueError("start_tick must not exceed end_tick")
         if (
+            self.start_record_sequence is not None
+            and self.end_record_sequence is not None
+            and self.start_record_sequence > self.end_record_sequence
+        ):
+            raise ValueError("start_record_sequence must not exceed end_record_sequence")
+        if (
             self.start_sim_time_s is not None
             and self.end_sim_time_s is not None
             and self.start_sim_time_s > self.end_sim_time_s
@@ -71,6 +87,10 @@ class RangeQuery:
             raise ValueError("start_sim_time_s must not exceed end_sim_time_s")
 
     def contains(self, generation: int, tick: int, sim_time_s: float | None, record_sequence: int) -> bool:
+        if self.start_record_sequence is not None and record_sequence < self.start_record_sequence:
+            return False
+        if self.end_record_sequence is not None and record_sequence > self.end_record_sequence:
+            return False
         if self.after_record_sequence is not None and record_sequence <= self.after_record_sequence:
             return False
         if self.generation is not None and generation != self.generation:
