@@ -131,3 +131,9 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
         "export-form",
     }:
         assert f'$("{interactive_id}")' in app
+    assert '<div class="range-tools" aria-label="Range controls">' in page
+    transport = page.split('<div class="transport">', 1)[1].split('</div>\n\n      <div class="timeline-toolbar">', 1)[
+        0
+    ]
+    for range_control in ("set-in", "set-out", "select-range", "clear-range"):
+        assert f'id="{range_control}"' in transport

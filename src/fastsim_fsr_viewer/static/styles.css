@@ -246,7 +246,19 @@ input, select {
 .timeline-splitter { background: var(--workbench); }
 
 .timeline-dock { min-height: 0; overflow: hidden; border-top: 1px solid var(--border); background: var(--panel); }
-.transport { height: 34px; justify-content: center; gap: 3px; padding: 3px 8px; border-bottom: 1px solid var(--border); background: #28292d; }
+.transport {
+  display: grid;
+  height: 34px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--border);
+  background: #28292d;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+.range-tools, .transport-controls, .transport-options { display: flex; align-items: center; gap: 3px; }
+.range-tools { min-width: 0; justify-self: start; }
+.range-tools > span { margin-right: 3px; color: var(--muted); font-size: 11px; }
+.transport-controls { justify-self: center; }
+.transport-options { justify-self: end; }
 .play { width: 30px; padding: 3px; border-color: #2f7dbf; color: white; background: #1767a8; }
 .transport select { width: auto; padding: 3px 6px; }
 .timeline-toolbar { height: 29px; justify-content: space-between; gap: 8px; padding: 0 8px; border-bottom: 1px solid var(--border); color: var(--muted); font-size: 11px; }

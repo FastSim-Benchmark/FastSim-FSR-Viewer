@@ -135,23 +135,34 @@
 
     <section id="timeline-dock" class="timeline-dock">
       <div class="transport">
-        <button id="jump-in" class="icon" type="button" title="Jump to In">|◀</button>
-        <button id="prev-frame" class="icon" type="button" title="Previous frame">◀</button>
-        <button id="play" class="play" type="button" aria-label="Play">▶</button>
-        <button id="play-selection" class="tiny" type="button" title="Play from In to Out">Play range</button>
-        <button id="next-frame" class="icon" type="button" title="Next frame">▶</button>
-        <button id="jump-out" class="icon" type="button" title="Jump to Out">▶|</button>
-        <select id="play-mode" aria-label="Playback range">
-          <option value="all">Full</option>
-          <option value="selection">Selection</option>
-          <option value="loop">Loop</option>
-        </select>
-        <select id="play-rate" aria-label="Playback speed">
-          <option value="0.25">¼×</option>
-          <option value="1" selected>1×</option>
-          <option value="2">2×</option>
-          <option value="4">4×</option>
-        </select>
+        <div class="range-tools" aria-label="Range controls">
+          <span>Range</span>
+          <button id="set-in" class="tiny" type="button" title="Set In at the red playhead (I)">Set In</button>
+          <button id="set-out" class="tiny" type="button" title="Set Out at the red playhead (O)">Set Out</button>
+          <button id="select-range" class="tiny ghost" type="button" title="Select the complete recording">Full range</button>
+          <button id="clear-range" class="tiny ghost" type="button" title="Clear In and Out">Clear</button>
+        </div>
+        <div class="transport-controls">
+          <button id="jump-in" class="icon" type="button" title="Jump to In">|◀</button>
+          <button id="prev-frame" class="icon" type="button" title="Previous frame">◀</button>
+          <button id="play" class="play" type="button" aria-label="Play">▶</button>
+          <button id="play-selection" class="tiny" type="button" title="Play from In to Out">Play range</button>
+          <button id="next-frame" class="icon" type="button" title="Next frame">▶</button>
+          <button id="jump-out" class="icon" type="button" title="Jump to Out">▶|</button>
+        </div>
+        <div class="transport-options">
+          <select id="play-mode" aria-label="Playback range">
+            <option value="all">Full</option>
+            <option value="selection">Selection</option>
+            <option value="loop">Loop</option>
+          </select>
+          <select id="play-rate" aria-label="Playback speed">
+            <option value="0.25">¼×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select>
+        </div>
       </div>
 
       <div class="timeline-toolbar">
@@ -162,10 +173,6 @@
             <option value="sim_time">Sim time</option>
             <option value="frame_id">Frame ID</option>
           </select>
-          <button id="set-in" class="tiny" type="button" title="Set In at the red playhead (I)">Set In</button>
-          <button id="set-out" class="tiny" type="button" title="Set Out at the red playhead (O)">Set Out</button>
-          <button id="select-range" class="tiny ghost" type="button" title="Select the complete recording">Full range</button>
-          <button id="clear-range" class="tiny ghost" type="button" title="Clear In and Out">Clear range</button>
           <button id="zoom-fit" class="tiny ghost" type="button">Fit</button>
           <button id="zoom-out" class="tiny ghost" type="button" aria-label="Zoom out">−</button>
           <input id="timeline-zoom" type="range" min="1" max="128" step="0.25" value="1" aria-label="Timeline zoom" />
