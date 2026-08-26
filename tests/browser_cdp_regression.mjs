@@ -82,6 +82,11 @@ try {
     });
     return { frame: frame(), dimensions: [canvas?.width || 0, canvas?.height || 0] };
   })()`);
+  const defaultRange = await evaluate(`(() => ({
+    selection: document.querySelector('#selection-readout').textContent,
+    boundaries: document.querySelector('#in-out-readout').textContent,
+    playEnabled: !document.querySelector('#play-selection').disabled,
+  }))()`);
 
   // A -> B -> A is synchronous at the controls, while decode/presentation is async.
   await evaluate(`(() => {
@@ -133,6 +138,44 @@ try {
         (frame.generation === previous.generation && frame.tick >= previous.tick));
   });
   const playbackAdvanced = playbackFrames.some((frame) => frame.recordSequence > playbackFrames[0].recordSequence);
+
+  await evaluate(`document.querySelector('#select-range').click(); document.querySelector('#jump-out').click()`);
+  await sleep(500);
+  const playbackEndFrame = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
+  await evaluate(`document.querySelector('#play').click()`);
+  await sleep(900);
+  const playbackRestartFrame = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
+  await evaluate(`document.querySelector('#play').click()`);
+  const playbackRestartedAtEnd = playbackRestartFrame < playbackEndFrame;
+
+  await evaluate(`document.querySelector('#jump-in').click()`);
+  await sleep(400);
+  const scrubStartFrame = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
+  await evaluate(`(() => {
+    const canvas = document.querySelector('#timeline-ruler'), rect = canvas.getBoundingClientRect();
+    const transform = document.querySelector('#timeline-playhead').style.transform;
+    const startX = Number(transform.match(/[-+]?\\d*\\.?\\d+/)?.[0] || 12);
+    window.__fsrScrubCanvas = canvas;
+    window.__fsrScrubPointer = 89;
+    canvas.dispatchEvent(new PointerEvent('pointerdown', {
+      pointerId: window.__fsrScrubPointer, bubbles: true,
+      clientX: rect.left + startX, clientY: rect.top + rect.height / 2,
+    }));
+    canvas.dispatchEvent(new PointerEvent('pointermove', {
+      pointerId: window.__fsrScrubPointer, bubbles: true,
+      clientX: rect.left + rect.width * .35, clientY: rect.top + rect.height / 2,
+    }));
+  })()`);
+  await sleep(700);
+  const scrubFrameWhileHeld = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
+  await evaluate(`(() => {
+    const canvas = window.__fsrScrubCanvas, rect = canvas.getBoundingClientRect();
+    canvas.dispatchEvent(new PointerEvent('pointerup', {
+      pointerId: window.__fsrScrubPointer, bubbles: true,
+      clientX: rect.left + rect.width * .35, clientY: rect.top + rect.height / 2,
+    }));
+  })()`);
+  const scrubUpdatedWhileHeld = scrubFrameWhileHeld > scrubStartFrame;
 
   const rangeEditing = await evaluate(`(() => {
     const text = (id) => document.querySelector('#' + id).textContent;
@@ -253,7 +296,7 @@ try {
   };
 
   const layout = await evaluate(`(() => {
-    const splitter = document.querySelector('#rail-splitter');
+    const splitter = document.querySelector('#rail-splitter'), sceneState = document.querySelector('#scene-state-splitter');
     const before = getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim();
     const rect = splitter.getBoundingClientRect();
     splitter.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 77, bubbles: true, clientX: rect.left + 2, clientY: rect.top + 2 }));
@@ -265,7 +308,25 @@ try {
     const moved = getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim();
     splitter.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
     const reset = getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim();
-    return { before, dragged, moved, reset, stored: JSON.parse(localStorage.getItem('fastsim-fsr-viewer.layout.v1') || '{}') };
+    const sceneBefore = getComputedStyle(document.documentElement).getPropertyValue('--scene-tree-height').trim();
+    const sceneRect = sceneState.getBoundingClientRect();
+    sceneState.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 78, bubbles: true, clientX: sceneRect.left + 2, clientY: sceneRect.top + 2 }));
+    sceneState.dispatchEvent(new PointerEvent('pointermove', { pointerId: 78, bubbles: true, clientX: sceneRect.left + 2, clientY: sceneRect.top + 28 }));
+    sceneState.dispatchEvent(new PointerEvent('pointerup', { pointerId: 78, bubbles: true, clientX: sceneRect.left + 2, clientY: sceneRect.top + 28 }));
+    const sceneMoved = getComputedStyle(document.documentElement).getPropertyValue('--scene-tree-height').trim();
+    return { before, dragged, moved, reset, sceneBefore, sceneMoved, stored: JSON.parse(localStorage.getItem('fastsim-fsr-viewer.layout.v1') || '{}') };
+  })()`);
+
+  const stackedInspector = await evaluate(`(() => {
+    const scene = document.querySelector('#inspect-pane-scene'), state = document.querySelector('#inspect-pane-state');
+    const entity = document.querySelector('#hierarchy .entity-row');
+    entity?.click();
+    return {
+      sceneVisible: !scene.hidden && scene.getBoundingClientRect().height > 0,
+      stateVisible: !state.hidden && state.getBoundingClientRect().height > 0,
+      ordered: scene.getBoundingClientRect().bottom <= state.getBoundingClientRect().top,
+      selected: document.querySelector('#hierarchy .entity-row[aria-pressed="true"]') !== null,
+    };
   })()`);
 
   const alignment = await evaluate(`(() => {
@@ -332,17 +393,21 @@ try {
   layout.persistedAfterReload = await evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim()`);
   const canvasPersistent = aba.canvasSame && curve.canvasSame && playbackSamples.every((sample) => sample.canvasSame);
   const report = {
-    initialLoaded, initial, playbackSamples, playbackFrames, playbackMonotonic, playbackAdvanced,
+    initialLoaded, initial, defaultRange, playbackSamples, playbackFrames, playbackMonotonic, playbackAdvanced,
+    playbackEndFrame, playbackRestartFrame, playbackRestartedAtEnd,
+    scrubStartFrame, scrubFrameWhileHeld, scrubUpdatedWhileHeld,
     aborts, maxInflight, latestDesired, canvasPersistent, rangeEditing, curve, layout, alignment, transport,
-    dataFilterChoice, dataFilter,
+    dataFilterChoice, dataFilter, stackedInspector,
   };
   if (!initialLoaded || playbackSamples.some((sample) => !sample.loaded || !sample.canvas.every(Boolean))) throw new Error(JSON.stringify(report));
   if (aborts || maxInflight > 2) throw new Error(JSON.stringify(report));
-  if (!latestDesired || !canvasPersistent || !playbackMonotonic || !playbackAdvanced) throw new Error(JSON.stringify(report));
+  if (!defaultRange.playEnabled || defaultRange.selection === 'All' || defaultRange.boundaries === 'In — · Out —') throw new Error(JSON.stringify(report));
+  if (!latestDesired || !canvasPersistent || !playbackMonotonic || !playbackAdvanced || !playbackRestartedAtEnd || !scrubUpdatedWhileHeld) throw new Error(JSON.stringify(report));
   if (!rangeEditing.setInUpdated || !rangeEditing.setOutUpdated || !rangeEditing.buttonRangeMatches || !rangeEditing.playRangeEnabled || !rangeEditing.shortcutInUpdated || !rangeEditing.shortcutOutUpdated || !rangeEditing.inputProtected) throw new Error(JSON.stringify(report));
   if (curve.legendCount !== 3 || curve.axis !== "sim_time" || curve.xLabel !== "Simulation time (s)" || curve.yLabel !== "Value (rad)" || curve.series.length !== 3 || curve.legends.some((item) => !item.includes("rad"))) throw new Error(JSON.stringify(report));
   if (curve.tooltipHidden || !curve.tooltip.includes(" s") || !/G\d+\/F\d+/.test(curve.tooltip) || !curve.tooltip.includes("rad") || !curve.tooltipHiddenAfterLeave || !curve.hoverDidNotRequestFrame || !curve.hoverKeptCursor || !curve.hoverKeptFrame) throw new Error(JSON.stringify(report));
-  if (layout.before === layout.dragged || layout.dragged === layout.moved || layout.reset !== "270px" || layout.persistedAfterReload !== "270px" || layout.stored["rail-splitter"] !== 270) throw new Error(JSON.stringify(report));
+  if (layout.before === layout.dragged || layout.dragged === layout.moved || layout.reset !== "270px" || layout.sceneBefore === layout.sceneMoved || layout.persistedAfterReload !== "270px" || layout.stored["rail-splitter"] !== 270) throw new Error(JSON.stringify(report));
+  if (!stackedInspector.sceneVisible || !stackedInspector.stateVisible || !stackedInspector.ordered || !stackedInspector.selected) throw new Error(JSON.stringify(report));
   if (alignment.rulerOffset !== 25 || alignment.timelineRulerHeight !== 25 || alignment.dimensions.headers[0] !== alignment.dimensions.timeline[0] || alignment.dimensions.headers[1] !== alignment.dimensions.timeline[1] || alignment.probes.some((probe) => probe.headerScroll !== probe.timelineScroll || Math.abs(probe.offset - probe.expected) > 1)) throw new Error(JSON.stringify(report));
   if (transport.delta > 1) throw new Error(JSON.stringify(report));
   if (!dataFilterChoice || !dataFilter?.streamStillListed || !dataFilter?.tracksRemoved) throw new Error(JSON.stringify(report));

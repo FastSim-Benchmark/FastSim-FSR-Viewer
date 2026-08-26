@@ -41,7 +41,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a6` pins official Replay `0.2.10`, the release aligned with FastSim Core
+Viewer `0.1.0a7` pins official Replay `0.2.10`, the release aligned with FastSim Core
 `0.1.0a12`. The Viewer installs only Replay's SDK-free offline dependency surface; it
 does not install FastSim Core or a simulator backend. Replay 0.2.10 supports the
 pinned FSR 0.2.0 offline-reader contract.
@@ -80,10 +80,12 @@ The explicit equivalent is:
 fsr_viewer serve ./records/run.fsr
 ```
 
-To select a playback/export interval, drag the red playhead, press **Set In** (or
-`I`), move it again, and press **Set Out** (or `O`). The blue In/Out handles remain
-directly draggable, and **Play range** plays only that interval. Selecting a data
-point opens its record details without moving the playhead or interval.
+The complete recording is selected by default. Drag either blue range handle to trim
+the interval, or drag the red playhead and press **Set In** (`I`) or **Set Out** (`O`).
+**Play range** plays only the selected interval. Playback and playhead scrubbing update
+camera frames continuously; replaying from the end restarts at the beginning. Selecting
+a data point opens its details without moving the playhead or interval. The right
+inspector keeps Scene above State so selecting an entity immediately exposes its state.
 
 To enable Linux double-click opening for the current user, run this once:
 

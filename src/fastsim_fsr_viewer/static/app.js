@@ -291,10 +291,12 @@ function renderHierarchy() {
     : [{ id: "recording", label: "Recording", kind: "FSR" }];
   values.forEach((entity) => {
     const button = document.createElement("button");
-    button.className = "entity-row";
+    button.className = `entity-row${state.selectedEntity === entity.id ? " selected" : ""}`;
+    button.setAttribute("aria-pressed", String(state.selectedEntity === entity.id));
     button.textContent = entity.label;
     button.onclick = async () => {
       state.selectedEntity = entity.id;
+      renderHierarchy();
       state.selectedAxis = null;
       state.selectedAxes.clear();
       renderCurvePicker();
@@ -361,6 +363,8 @@ async function refreshTimeline() {
     state.cursor = Number.isFinite(first?.sim_time_s)
       ? itemValue(first)
       : axis().min;
+    const full = axis();
+    state.range = { in: full.min, out: full.max };
   }
   $("timeline-status").textContent =
     `${(data.source_record_count ?? data.items.length).toLocaleString()} records · ${visibleRows().length} tracks${data.sampled ? " · overview" : ""}`;
@@ -754,6 +758,8 @@ async function updateCurrentValues() {
         position = data.values.find(
           (value) => value.channel === "robot.joint_position",
         )?.value;
+      if (state.selectedEntity)
+        $("entity-state").textContent = JSON.stringify(data.values, null, 2);
       rows.forEach((row) => {
         const value =
           row.type === "observation" ? position?.[row.component] : null;
@@ -1044,7 +1050,6 @@ async function showTimelinePoint(item, row) {
   };
   state.selectedPoint = selected;
   drawTimeline();
-  activateTab($("inspect-tab-state"));
   $("state-clock").textContent =
     `${Number.isFinite(item.sim_time_s) ? `${item.sim_time_s.toFixed(3)} s` : "time —"} · Frame #${item.tick} · Record #${item.record_sequence}`;
   $("entity-state").textContent = "Loading…";
@@ -1091,11 +1096,16 @@ function pointerDown(event) {
     return;
   }
   let mode = null;
-  if (Math.abs(inX - x) <= 8) mode = "in";
+  if (Math.abs(cursorX - x) <= 8) mode = "cursor";
+  else if (Math.abs(inX - x) <= 8) mode = "in";
   else if (Math.abs(outX - x) <= 8) mode = "out";
-  else if (Math.abs(cursorX - x) <= 8) mode = "cursor";
   if (!mode) return;
-  canvas.setPointerCapture?.(event.pointerId);
+  try {
+    canvas.setPointerCapture?.(event.pointerId);
+  } catch (_) {
+    // Synthetic browser regressions have no active device pointer. Real pointer
+    // input captures normally; keeping the drag state here also supports assistive input.
+  }
   state.dragging = {
     mode,
     target: canvas,
@@ -1130,8 +1140,11 @@ function pointerMove(event) {
   drawTimeline();
 }
 function pointerUp(event) {
-  if (event && state.dragging?.target === event.currentTarget)
-    event.currentTarget.releasePointerCapture?.(state.dragging.pointerId);
+  if (event && state.dragging?.target === event.currentTarget) {
+    try {
+      event.currentTarget.releasePointerCapture?.(state.dragging.pointerId);
+    } catch (_) {}
+  }
   state.dragging = null;
   updateSelectionReadouts();
   drawTimeline();
@@ -1205,12 +1218,16 @@ async function renderFrameWork(work) {
     }),
   );
   if (
+    !state.playing &&
+    state.dragging?.mode !== "cursor" &&
     state.frameScheduler.pending &&
     state.frameScheduler.pending.signature !== work.signature
   )
     return false;
   await new Promise((resolve) => requestAnimationFrame(resolve));
   if (
+    !state.playing &&
+    state.dragging?.mode !== "cursor" &&
     state.frameScheduler.pending &&
     state.frameScheduler.pending.signature !== work.signature
   )
@@ -1891,10 +1908,13 @@ function togglePlayback() {
   if (!initialValues.length) return;
   state.playing = true;
   state.playbackStart = performance.now();
-  state.playbackOrigin = Math.max(
-    bounds.in,
-    Math.min(bounds.out, state.cursor),
-  );
+  const span = Math.max(bounds.out - bounds.in, Number.EPSILON),
+    restartThreshold = Math.max(span * 0.0001, Number.EPSILON),
+    cursorAtEnd = state.cursor >= bounds.out - restartThreshold;
+  state.playbackOrigin = cursorAtEnd
+    ? bounds.in
+    : Math.max(bounds.in, Math.min(bounds.out, state.cursor));
+  if (cursorAtEnd) setCursor(bounds.in);
   state.playbackPaint = 0;
   $("play").textContent = "❚❚";
   const advance = (now) => {
@@ -2249,6 +2269,14 @@ function installSplitters() {
       bounds: () => [280, Math.max(280, $("workspace-grid").clientWidth - 420)],
       fromPointer: (event) => $("workspace-grid").getBoundingClientRect().right - event.clientX,
       keyDelta: (key, step) => (key === "ArrowLeft" ? step : key === "ArrowRight" ? -step : 0),
+    }),
+    installSplitter({
+      id: "scene-state-splitter",
+      variable: "--scene-tree-height",
+      fallback: 240,
+      bounds: () => [110, Math.max(110, $("scene-panel").clientHeight - 150)],
+      fromPointer: (event) => event.clientY - $("scene-panel").getBoundingClientRect().top,
+      keyDelta: (key, step) => (key === "ArrowDown" ? step : key === "ArrowUp" ? -step : 0),
     }),
     installSplitter({
       id: "timeline-splitter",

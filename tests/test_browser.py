@@ -107,6 +107,13 @@ def test_real_droid_browser_cdp_keeps_frames_and_timeline_rows_synchronized(tmp_
     assert report["canvasPersistent"] is True
     assert report["latestDesired"] is True
     assert report["playbackMonotonic"] is True
+    assert report["playbackRestartedAtEnd"] is True
+    assert report["scrubUpdatedWhileHeld"] is True
+    assert report["defaultRange"]["playEnabled"] is True
+    assert report["stackedInspector"]["sceneVisible"] is True
+    assert report["stackedInspector"]["stateVisible"] is True
+    assert report["stackedInspector"]["ordered"] is True
+    assert report["stackedInspector"]["selected"] is True
     assert report["rangeEditing"]["setInUpdated"] is True
     assert report["rangeEditing"]["setOutUpdated"] is True
     assert report["rangeEditing"]["buttonRangeMatches"] is True

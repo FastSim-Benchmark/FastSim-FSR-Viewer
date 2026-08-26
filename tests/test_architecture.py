@@ -51,6 +51,7 @@ def test_workbench_splitters_have_live_aria_targets_and_persistent_layout_contra
     for splitter, target in {
         "rail-splitter": "left-rail workbench",
         "inspector-splitter": "viewport-stack scene-panel",
+        "scene-state-splitter": "inspect-pane-scene inspect-pane-state",
         "timeline-splitter": "workbench timeline-dock",
     }.items():
         assert f'id="{splitter}"' in page
@@ -61,6 +62,19 @@ def test_workbench_splitters_have_live_aria_targets_and_persistent_layout_contra
     assert "fastsim-fsr-viewer.layout.v1" in app
     assert "installTimelineScrollSync" in app
     assert "A → B → A" in app
+
+
+def test_scene_and_state_are_simultaneously_visible_stacked_inspector_sections() -> None:
+    root = Path(__file__).parents[1]
+    page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
+    app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
+    assert 'id="inspect-pane-scene" class="inspect-pane inspector-section"' in page
+    assert 'id="inspect-pane-state" class="inspect-pane state-pane inspector-section"' in page
+    state_opening_tag = page.split('<section id="inspect-pane-state"', 1)[1].split(">", 1)[0]
+    assert "hidden" not in state_opening_tag
+    assert 'id="inspect-tab-scene"' not in page
+    assert 'id="inspect-tab-state"' not in page
+    assert 'activateTab($("inspect-tab-state"))' not in app
 
 
 def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> None:

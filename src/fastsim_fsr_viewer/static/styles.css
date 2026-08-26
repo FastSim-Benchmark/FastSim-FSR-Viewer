@@ -3,6 +3,7 @@
   --bg: #17181a;
   --workbench: #1e1f22;
   --panel: #242529;
+  --scene-tree-height: 240px;
   --raised: #2d2f34;
   --input: #191a1d;
   --border: #383a40;
@@ -215,8 +216,21 @@ input, select {
 .curve-tooltip strong { color: #fff; font-weight: 600; }
 .curve-tooltip span::before { display: inline-block; width: 9px; height: 2px; margin: 0 5px 3px 0; background: var(--swatch); content: ""; }
 
-.scene-panel { display: grid; grid-template-rows: 33px minmax(0, 1fr); border-left: 1px solid var(--border); }
-.inspect-pane { overflow: auto; }
+.scene-panel { display: grid; grid-template-rows: minmax(110px, var(--scene-tree-height)) 6px minmax(144px, 1fr); border-left: 1px solid var(--border); }
+.inspect-pane { min-height: 0; overflow: auto; }
+.inspector-section { background: var(--panel); }
+.inspector-heading,
+.inspector-heading-row {
+  min-height: 32px;
+  margin: 0;
+  border-bottom: 1px solid var(--border);
+  color: #d7dbe2;
+  font-size: 12px;
+  font-weight: 600;
+}
+.inspector-heading { padding: 8px 9px 7px; }
+.inspector-heading-row { display: flex; align-items: center; justify-content: space-between; }
+.inspector-heading-row .inspector-heading { min-height: 0; padding: 0 9px; border: 0; }
 .hierarchy { padding: 5px; }
 .entity-row {
   display: flex;
@@ -231,8 +245,8 @@ input, select {
   text-align: left;
 }
 .entity-row:hover, .entity-row.selected { background: #ffffff0d; }
-.state-pane { display: grid; min-height: 0; grid-template-rows: 28px minmax(0, 1fr); }
-.state-clock { padding: 6px 9px; border-bottom: 1px solid var(--border); color: var(--muted); font-family: "DejaVu Sans Mono", monospace; font-size: 11px; }
+.state-pane { display: grid; min-height: 0; grid-template-rows: 32px minmax(0, 1fr); }
+.state-clock { overflow: hidden; padding: 0 9px; color: var(--muted); font-family: "DejaVu Sans Mono", monospace; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .scene-panel pre { min-height: 0; padding: 9px; }
 
 .splitter { position: relative; z-index: 5; flex: none; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent; }

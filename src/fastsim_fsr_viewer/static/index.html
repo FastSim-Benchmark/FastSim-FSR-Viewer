@@ -104,16 +104,27 @@
             aria-valuenow="360"
           ></button>
 
-          <aside id="scene-panel" class="panel scene-panel">
-            <div class="tabs" role="tablist" aria-label="Scene inspector">
-              <button id="inspect-tab-scene" role="tab" aria-selected="true" aria-controls="inspect-pane-scene" type="button">Scene</button>
-              <button id="inspect-tab-state" role="tab" aria-selected="false" aria-controls="inspect-pane-state" type="button">State</button>
-            </div>
-            <section id="inspect-pane-scene" class="tab-pane inspect-pane" role="tabpanel" aria-labelledby="inspect-tab-scene">
+          <aside id="scene-panel" class="panel scene-panel" aria-label="Scene and state inspector">
+            <section id="inspect-pane-scene" class="inspect-pane inspector-section" aria-labelledby="scene-heading">
+              <h2 id="scene-heading" class="inspector-heading">Scene</h2>
               <div id="hierarchy" class="hierarchy"></div>
             </section>
-            <section id="inspect-pane-state" class="tab-pane inspect-pane state-pane" role="tabpanel" aria-labelledby="inspect-tab-state" hidden>
-              <div id="state-clock" class="state-clock">—</div>
+            <button
+              id="scene-state-splitter"
+              class="splitter splitter-horizontal"
+              type="button"
+              role="separator"
+              aria-label="Resize scene and state inspector"
+              aria-orientation="horizontal"
+              aria-controls="inspect-pane-scene inspect-pane-state"
+              aria-valuemin="110"
+              aria-valuenow="240"
+            ></button>
+            <section id="inspect-pane-state" class="inspect-pane state-pane inspector-section" aria-labelledby="state-heading">
+              <div class="inspector-heading-row">
+                <h2 id="state-heading" class="inspector-heading">State</h2>
+                <span id="state-clock" class="state-clock">—</span>
+              </div>
               <pre id="entity-state">Select an entity.</pre>
             </section>
           </aside>

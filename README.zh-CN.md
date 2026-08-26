@@ -39,7 +39,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a5` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
+Viewer `0.1.0a7` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
 `0.1.0a12` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
 或任何仿真后端。Replay 0.2.10 支持精确 pin 的 FSR 0.2.0 离线读取合同。
 
@@ -74,9 +74,11 @@ fsr_viewer inspect ./records/run.fsr --json
 fsr_viewer serve ./records/run.fsr
 ```
 
-设置播放或导出区间时，先拖动红色播放线，点击 **Set In**（或按 `I`），再次移动后点击
-**Set Out**（或按 `O`）。蓝色 In/Out 标记也可以直接拖动，**Play range** 只播放该区间。
-点击某条数据轨道上的点只会打开记录详情，不会移动播放线或区间。
+打开文件后默认选中完整时间线。直接拖动左右两个蓝色区间标记即可缩短范围，也可以拖动
+红色播放线后点击 **Set In**（或按 `I`）和 **Set Out**（或按 `O`）。**Play range** 只播放
+选定区间。播放及拖动红色播放线时，相机画面都会持续刷新；播放线位于末尾时再次播放会从
+开头重新开始。点击数据轨道上的点只会打开记录详情，不会移动播放线或区间。右侧检查器
+固定为上方 Scene、下方 State，选择实体后可以直接查看状态，不需要切换标签页。
 
 要在 Linux 中启用双击打开，当前用户只需执行一次：
 
