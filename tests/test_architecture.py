@@ -30,8 +30,8 @@ def test_runtime_dependencies_are_exactly_the_two_sdk_free_public_packages() -> 
     pyproject = (Path(__file__).parents[1] / "pyproject.toml").read_text()
     dependency_block = pyproject.split("dependencies = [", 1)[1].split("]", 1)[0]
     assert dependency_block.count('"') == 4
-    assert "fastsim-recording-format==0.1.1" in dependency_block
-    assert "fastsim-plugin-replay==0.2.8" in dependency_block
+    assert "fastsim-recording-format==0.2.0" in dependency_block
+    assert "fastsim-plugin-replay==0.2.10" in dependency_block
 
 
 def test_public_console_script_and_compatibility_aliases_share_one_entrypoint() -> None:

@@ -16,7 +16,7 @@ def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         main(["--version"])
     assert version_exit.value.code == 0
-    assert capsys.readouterr().out.strip() == "fsr_viewer 0.1.0a2"
+    assert capsys.readouterr().out.strip() == "fsr_viewer 0.1.0a3"
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
     assert help_exit.value.code == 0
@@ -48,18 +48,21 @@ def test_direct_fsr_argument_is_the_serve_shortcut(tmp_path: Path, monkeypatch) 
 def test_cli_bounded_export_and_error_are_beginner_readable(tmp_path: Path, capsys) -> None:
     source = write_fixture(tmp_path / "run.fsr")
     output = tmp_path / "controls.jsonl"
-    assert main(
-        [
-            "export",
-            str(source),
-            "--format",
-            "jsonl",
-            "--stream",
-            "control.authored",
-            "--output",
-            str(output),
-        ]
-    ) == 0
+    assert (
+        main(
+            [
+                "export",
+                str(source),
+                "--format",
+                "jsonl",
+                "--stream",
+                "control.authored",
+                "--output",
+                str(output),
+            ]
+        )
+        == 0
+    )
     assert output.exists()
     assert main(["inspect", str(tmp_path / "missing.fsr")]) == 2
     assert "cannot open FSR input" in capsys.readouterr().err

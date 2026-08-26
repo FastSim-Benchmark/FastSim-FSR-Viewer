@@ -39,9 +39,9 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a2` 精确依赖官方 Replay `0.2.8`；该版本与 FastSim Core
+Viewer `0.1.0a3` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
 `0.1.0a11` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
-或任何仿真后端。Replay 0.2.8 的离线 Reader 实现及 FSR v1 合同与 0.2.7 保持不变。
+或任何仿真后端。Replay 0.2.10 支持精确 pin 的 FSR 0.2.0 离线读取合同。
 
 源码开发环境：
 
@@ -174,7 +174,7 @@ schema 数、JSON 节点数和嵌套深度限制。
 
 首次打开需要执行一次 O(文件大小) 的完整性验证，这是有意保留的安全边界；它不会把媒体
 payload 全部载入内存。Viewer 常驻一个格式索引，官方 Replay 类型化读取器只在第一次读取
-类型化数据时创建。Replay 0.2.8 没有共享已有已验证索引的公共构造接口，因此本版本明确
+类型化数据时创建。Replay 0.2.10 没有共享已有已验证索引的公共构造接口，因此本版本明确
 不访问 Replay 私有实现。未来 Replay 提供统一索引 facade 后，可以在不改变 Viewer API
 或 FSR 格式的情况下去掉第二份验证索引。
 
@@ -185,7 +185,7 @@ payload 全部载入内存。Viewer 常驻一个格式索引，官方 Replay 类
 JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分别针对普通相机录制
 和仅含 Gap 的录制执行纵切测试。
 
-Viewer `0.1.0a2` 与 Replay `0.2.8` 已额外通过最终真实 FastSim Core a11 / Record 0.3.1
+Viewer `0.1.0a3` 与 Replay `0.2.10` 已额外通过最终真实 FastSim Core a11 / Record 0.3.1
 相机录制门禁。该 FSR 为 2,162,418,429 字节，包含 17,393 条记录、13 条流和 773 帧
 1280x720 RGB。干净安装的 Wheel 在三次热缓存 CLI 测量中的完整校验耗时中位数为 2.36 秒，
 最大 RSS 中位数为 91,340 KiB。本机 API 已实际返回 health、inspect、streams、中段有界

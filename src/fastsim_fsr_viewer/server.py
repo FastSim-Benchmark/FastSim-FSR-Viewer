@@ -14,11 +14,14 @@ from contextlib import contextmanager, suppress
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
+from pathlib import Path
 from typing import BinaryIO, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 from .document import FSRDocument
 from .errors import ViewerError, ViewerLimitError
+from .exporter import export_mp4
+from .jobs import ExportJobs, ExportRequest
 from .model import RangeQuery
 from .portable import to_json_value
 
@@ -30,7 +33,10 @@ _ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/assets/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/assets/api.js": ("api.js", "text/javascript; charset=utf-8"),
+    "/assets/export-jobs.js": ("export-jobs.js", "text/javascript; charset=utf-8"),
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/assets/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
     "/assets/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 _HTTP_SPOOL_MEMORY_BYTES = 1 << 20
@@ -64,7 +70,10 @@ class ViewerService:
             raise ValueError("token must contain at least 32 characters")
         self._document = document
         self._token = effective_token
-        self._server = _ViewerHTTPServer((host, port), _ViewerHandler, document=document, token=effective_token)
+        self._jobs = ExportJobs(document)
+        self._server = _ViewerHTTPServer(
+            (host, port), _ViewerHandler, document=document, token=effective_token, jobs=self._jobs
+        )
         self._thread: threading.Thread | None = None
         self._serving_thread: threading.Thread | None = None
         self._serve_ready = threading.Event()
@@ -136,6 +145,7 @@ class ViewerService:
                 self._server.wait_for_requests()
             except BaseException as error:
                 first_error = error
+            self._jobs.close()
             try:
                 self._document.close()
             except BaseException as error:
@@ -172,11 +182,13 @@ class _ViewerHTTPServer(ThreadingHTTPServer):
         *,
         document: FSRDocument,
         token: str,
+        jobs: ExportJobs,
     ) -> None:
         if ":" in address[0]:
             self.address_family = socket.AF_INET6
         self.document = document
         self.token = token
+        self.jobs = jobs
         self._request_state = threading.Condition()
         self._accepting_requests = True
         self._active_requests = 0
@@ -295,12 +307,40 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if size < 0 or size > self.server.document.limits.max_request_bytes:
             self._error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "REQUEST_TOO_LARGE", "request body exceeds the limit")
             return
+        body = b""
         if size:
             body = self.rfile.read(size)
             if len(body) != size:
                 self.close_connection = True
                 self._error(HTTPStatus.BAD_REQUEST, "INCOMPLETE_BODY", "request body ended before Content-Length")
                 return
+        if parsed.path == "/api/v1/export-jobs":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                if not isinstance(payload, Mapping):
+                    raise ValueError("job body must be a JSON object")
+                streams = payload.get("streams", [])
+                if not isinstance(streams, list) or not all(isinstance(item, str) for item in streams):
+                    raise ValueError("streams must be a string array")
+                request = ExportRequest(
+                    format=_string(payload, "format"),
+                    streams=tuple(streams),
+                    camera=_optional_payload_string(payload, "camera"),
+                    query=_payload_range(payload),
+                    limit=_payload_integer(payload, "limit", 2_000, 1),
+                    fps=_payload_float(payload, "fps", 30.0, 0.000_001),
+                )
+                self._json(HTTPStatus.ACCEPTED, self.server.jobs.submit(request))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, ViewerLimitError) as error:
+                self._error(HTTPStatus.BAD_REQUEST, "INVALID_REQUEST", str(error))
+            return
+        if parsed.path.startswith("/api/v1/export-jobs/") and parsed.path.endswith("/cancel"):
+            job_id = parsed.path.removeprefix("/api/v1/export-jobs/").removesuffix("/cancel").strip("/")
+            try:
+                self._json(HTTPStatus.OK, self.server.jobs.cancel(job_id))
+            except KeyError:
+                self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "export job does not exist")
+            return
         if parsed.path != "/api/v1/shutdown":
             self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "resource does not exist")
             return
@@ -323,6 +363,20 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/cameras":
             self._json(HTTPStatus.OK, {"cameras": document.camera_summaries()})
+            return
+        if path == "/api/v1/workspace":
+            self._json(HTTPStatus.OK, document.workspace_metadata())
+            return
+        if path == "/api/v1/entity-state":
+            self._json(
+                HTTPStatus.OK,
+                document.entity_state(
+                    _required(values, "entity"),
+                    generation=_integer(values, "generation", None, 0),
+                    tick=_integer(values, "tick", None, 0),
+                    limit=_integer(values, "limit", 64, 1),
+                ),
+            )
             return
         if path == "/api/v1/timeline":
             self._json(
@@ -354,6 +408,28 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     field=_optional(values, "field"),
                     query=_range(values),
                     limit=_integer(values, "limit", 2_000, 1),
+                    pixels=_optional_integer(values, "pixels", 16),
+                ),
+            )
+            return
+        if path == "/api/v1/current-values":
+            self._json(
+                HTTPStatus.OK,
+                document.current_values(
+                    _many(values, "stream") or (),
+                    query=_range(values),
+                ),
+            )
+            return
+        if path == "/api/v1/joint-comparison":
+            self._json(
+                HTTPStatus.OK,
+                document.joint_comparison(
+                    _required(values, "entity"),
+                    _required(values, "axis"),
+                    query=_range(values),
+                    limit=_integer(values, "limit", 2_000, 1),
+                    pixels=_optional_integer(values, "pixels", 16),
                 ),
             )
             return
@@ -385,16 +461,60 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/export":
             self._download(values)
             return
+        if path.startswith("/api/v1/export-jobs/"):
+            suffix = path.removeprefix("/api/v1/export-jobs/")
+            if suffix.endswith("/download"):
+                job_id = suffix.removesuffix("/download").strip("/")
+                output, content_type = self.server.jobs.completed_file(job_id)
+                with output.open("rb") as payload:
+                    self._stream(
+                        HTTPStatus.OK,
+                        payload,
+                        output.stat().st_size,
+                        content_type,
+                        extra_headers={"Content-Disposition": f'attachment; filename="{output.name}"'},
+                    )
+                return
+            self._json(HTTPStatus.OK, self.server.jobs.status(suffix))
+            return
         self._error(HTTPStatus.NOT_FOUND, "NOT_FOUND", "API route does not exist")
 
     def _download(self, values: Mapping[str, list[str]]) -> None:
         format_name = _required(values, "format")
-        stream_id = _required(values, "stream")
         limit = _integer(values, "limit", 2_000, 1)
         response_limit = min(
             self.server.document.limits.max_export_bytes,
             self.server.document.limits.max_http_response_bytes,
         )
+        if format_name == "mp4":
+            camera = _required(values, "camera")
+            safe_camera = "".join(
+                character if character.isalnum() or character in "-_" else "_" for character in camera
+            )
+            with tempfile.TemporaryDirectory(prefix="fastsim-fsr-viewer-") as directory:
+                output = Path(directory) / f"{safe_camera}.mp4"
+                export_mp4(
+                    self.server.document,
+                    camera,
+                    output,
+                    fps=_optional_float(values, "fps", 0.000_001) or 30.0,
+                    query=_range(values),
+                    limit=limit,
+                    timeout_s=_optional_float(values, "timeout", 0.000_001) or 120.0,
+                )
+                with output.open("rb") as payload:
+                    size = output.stat().st_size
+                    if size > response_limit:
+                        raise ViewerLimitError("MP4 export exceeds the configured HTTP response limit")
+                    self._stream(
+                        HTTPStatus.OK,
+                        payload,
+                        size,
+                        "video/mp4",
+                        extra_headers={"Content-Disposition": f'attachment; filename="{safe_camera}.mp4"'},
+                    )
+            return
+        stream_id = _required(values, "stream")
         content_type: str
         suffix: str
         with tempfile.SpooledTemporaryFile(max_size=_HTTP_SPOOL_MEMORY_BYTES, mode="w+b") as payload:
@@ -408,21 +528,24 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     query=_range(values),
                     limit=limit,
                 ):
-                    encoded = json.dumps(
-                        {
-                            "stream_id": record.stream.stream_id,
-                            "kind": record.kind,
-                            "record_sequence": record.ref.record_sequence,
-                            "source_sequence": record.ref.source_sequence,
-                            "generation": record.ref.generation,
-                            "tick": record.ref.tick,
-                            "sim_time_s": record.ref.sim_time_s,
-                            "metadata": to_json_value(record.metadata),
-                            "value": to_json_value(record.decoded),
-                        },
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    ).encode("utf-8") + b"\n"
+                    encoded = (
+                        json.dumps(
+                            {
+                                "stream_id": record.stream.stream_id,
+                                "kind": record.kind,
+                                "record_sequence": record.ref.record_sequence,
+                                "source_sequence": record.ref.source_sequence,
+                                "generation": record.ref.generation,
+                                "tick": record.ref.tick,
+                                "sim_time_s": record.ref.sim_time_s,
+                                "metadata": to_json_value(record.metadata),
+                                "value": to_json_value(record.decoded),
+                            },
+                            sort_keys=True,
+                            separators=(",", ":"),
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
                     size = _spool_write(binary_payload, encoded, size=size, limit=response_limit)
             elif format_name == "csv":
                 content_type = "text/csv; charset=utf-8"
@@ -442,7 +565,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                         to_json_value(record.decoded), sort_keys=True, separators=(",", ":")
                     ).replace('"', '""')
                     encoded = (
-                        f'{record.ref.record_sequence},{record.ref.source_sequence},{record.ref.generation},'
+                        f"{record.ref.record_sequence},{record.ref.source_sequence},{record.ref.generation},"
                         f'{record.ref.tick},{record.ref.sim_time_s},"{encoded_value}"\n'
                     ).encode()
                     size = _spool_write(binary_payload, encoded, size=size, limit=response_limit)
@@ -612,6 +735,45 @@ def _optional_float(values: Mapping[str, list[str]], key: str, minimum: float) -
     if value < minimum or value == float("inf") or value != value:
         raise ValueError(f"{key} must be a finite number at least {minimum}")
     return value
+
+
+def _string(payload: Mapping[str, object], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _optional_payload_string(payload: Mapping[str, object], key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{key} must be a non-empty string")
+    return value
+
+
+def _payload_integer(payload: Mapping[str, object], key: str, default: int, minimum: int) -> int:
+    value = payload.get(key, default)
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key} must be an integer at least {minimum}")
+    return value
+
+
+def _payload_float(payload: Mapping[str, object], key: str, default: float, minimum: float) -> float:
+    value = payload.get(key, default)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"{key} must be a number")
+    number = float(value)
+    if number < minimum or number == float("inf") or number != number:
+        raise ValueError(f"{key} must be finite and at least {minimum}")
+    return number
+
+
+def _payload_range(payload: Mapping[str, object]) -> RangeQuery:
+    allowed = {"generation", "start_tick", "end_tick", "start_time", "end_time"}
+    values = {key: [str(value)] for key, value in payload.items() if key in allowed}
+    return _range(values)
 
 
 def _boolean(values: Mapping[str, list[str]], key: str, default: bool) -> bool:

@@ -41,10 +41,10 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a2` pins official Replay `0.2.8`, the release aligned with FastSim Core
+Viewer `0.1.0a3` pins official Replay `0.2.10`, the release aligned with FastSim Core
 `0.1.0a11`. The Viewer installs only Replay's SDK-free offline dependency surface; it
-does not install FastSim Core or a simulator backend. Replay 0.2.8 keeps the same
-offline-reader implementation and FSR v1 contract as 0.2.7.
+does not install FastSim Core or a simulator backend. Replay 0.2.10 supports the
+pinned FSR 0.2.0 offline-reader contract.
 
 For source development:
 
@@ -195,7 +195,7 @@ Initial container validation is intentionally an O(file size) integrity operatio
 It does not load media payloads into memory. The Viewer maintains one format index;
 the official typed Replay reader is instantiated only on the first typed read. A
 future Replay index facade can remove the second validated index without changing the
-Viewer API or FSR format. Replay 0.2.8 has no public constructor that shares an existing
+Viewer API or FSR format. Replay 0.2.10 has no public constructor that shares an existing
 validated FSR index, so this release deliberately does not reach into Replay internals.
 
 ## Current release status
@@ -206,7 +206,7 @@ calibration, the protected loopback service, the independent frontend, Linux fil
 association, and JSONL/CSV/PNG/MP4 export. The packaged JavaScript is also executed in
 real Chrome gates for a normal camera recording and a gap-only recording.
 
-Viewer `0.1.0a2` with Replay `0.2.8` has additionally passed the final real FastSim
+Viewer `0.1.0a3` with Replay `0.2.10` has additionally passed the final real FastSim
 Core a11 / Record 0.3.1 camera recording gate. The 2,162,418,429-byte FSR contains
 17,393 records, 13 streams, and 773 RGB frames at 1280x720. A clean installed Wheel
 fully validated it in a median 2.36 s with median 91,340 KiB maximum RSS across three

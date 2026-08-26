@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import heapq
 import math
 import os
 import stat
+import struct
 import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -32,6 +34,7 @@ from .portable import to_json_value
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Owner = TypeVar("_Owner", bound="_OperationOwner")
+_MISSING = object()
 
 
 class _OperationOwner(Protocol):
@@ -255,18 +258,146 @@ class FSRDocument:
         with self._index_lock:
             for camera, roles in sorted(grouped.items()):
                 rgb = roles.get("rgb")
+                rgb_records = () if rgb is None else self._reader.records(rgb.stream_id)
                 result.append(
                     {
                         "camera": camera,
                         "roles": {role: stream.stream_id for role, stream in sorted(roles.items())},
-                        "frame_count": 0 if rgb is None else len(self._reader.records(rgb.stream_id)),
+                        "frame_count": len(rgb_records),
+                        "first": None if not rgb_records else _clock_json(rgb_records[0]),
+                        "last": None if not rgb_records else _clock_json(rgb_records[-1]),
                         "shape": None if rgb is None else to_json_value(rgb.attributes.get("shape")),
-                        "initial_calibration_digest": None
-                        if rgb is None
-                        else rgb.attributes.get("calibration_digest"),
+                        "initial_calibration_digest": None if rgb is None else rgb.attributes.get("calibration_digest"),
                     }
                 )
         return result
+
+    @_leased
+    def workspace_metadata(self) -> dict[str, Any]:
+        """Return a bounded, SDK-free workbench model without decoding payloads.
+
+        Entity names are deliberately inferred only from immutable manifest/stream
+        labels.  The viewer never guesses simulator topology or imports a backend.
+        """
+
+        self._require_open()
+        manifest = self._reader.manifest
+        candidates: set[str] = set()
+        entities = manifest.get("entities") if isinstance(manifest, Mapping) else None
+        if isinstance(entities, Mapping):
+            candidates.update(str(key) for key in entities if isinstance(key, str))
+        observations = _manifest_mappings(manifest.get("observations") if isinstance(manifest, Mapping) else None)
+        controls = _manifest_mappings(manifest.get("control_targets") if isinstance(manifest, Mapping) else None)
+        for descriptor in observations:
+            entity_id = descriptor.get("entity_id")
+            if isinstance(entity_id, str):
+                candidates.add(entity_id)
+        for target in controls:
+            entity_id = target.get("entity_id")
+            if isinstance(entity_id, str):
+                candidates.add(entity_id)
+        for stream_id in self._streams:
+            parts = stream_id.split(".")
+            if len(parts) >= 2 and parts[0] in {"robots", "objects", "entities", "scenes"}:
+                candidates.add(".".join(parts[:2]))
+        hierarchy = [
+            {"id": item, "label": _entity_label(item), "kind": item.split(".", 1)[0], "children": []}
+            for item in sorted(candidates)[: self._limits.max_page_records]
+        ]
+        numeric = [
+            {
+                "stream_id": item.stream_id,
+                "label": item.stream_id,
+                "kind": classify_stream(item),
+                "record_count": len(self._reader.records(item.stream_id)),
+            }
+            for item in sorted(self._streams.values(), key=lambda value: value.stream_id)
+            if item.media_type != "image/rgb"
+        ]
+        semantic_series: list[dict[str, Any]] = []
+        for descriptor in observations:
+            entity_id, key = descriptor.get("entity_id"), descriptor.get("key")
+            if not isinstance(entity_id, str) or not isinstance(key, str):
+                continue
+            shape = descriptor.get("shape")
+            dimensions = shape[0] if isinstance(shape, Sequence) and len(shape) == 1 and type(shape[0]) is int else 1
+            if not 1 <= dimensions <= 64:
+                continue
+            for component in range(dimensions):
+                semantic_series.append(
+                    {
+                        "stream_id": "observations.numeric",
+                        "field": f"observation:{key}:{component}",
+                        "label": _observation_axis_label(key, component, controls),
+                        "path": f"{entity_id}.{key}",
+                        "entity_id": entity_id,
+                        "unit": descriptor.get("unit"),
+                        "kind": "observation",
+                        "component": component,
+                    }
+                )
+        return {
+            "schema": "fastsim-fsr-viewer-workspace/1",
+            "hierarchy": hierarchy,
+            "series": (semantic_series or numeric)[: self._limits.max_page_records],
+            "cameras": self.camera_summaries(),
+        }
+
+    @_leased
+    def entity_state(self, entity_id: str, *, generation: int, tick: int, limit: int = 64) -> dict[str, Any]:
+        """Return latest bounded record values whose stream label belongs to an entity."""
+
+        if not entity_id or type(limit) is not int or not 1 <= limit <= self._limits.max_page_records:
+            raise ViewerLimitError("entity state request is outside Viewer bounds")
+        prefix = f"{entity_id}."
+        matching = [stream_id for stream_id in self._streams if stream_id.startswith(prefix)]
+        values: list[dict[str, Any]] = []
+        for stream_id in matching[:limit]:
+            with self._typed_lock:
+                record = self._ensure_replay_locked().seek(
+                    stream_id,
+                    generation=generation,
+                    tick=tick,
+                    mode="at_or_before",
+                )
+            if record is not None:
+                values.append({"stream_id": stream_id, "record": self._offline_json(record, include_binary=False)})
+        if len(values) < limit:
+            values.extend(
+                self._embedded_entity_state(entity_id, generation=generation, tick=tick, limit=limit - len(values))
+            )
+        return {
+            "schema": "fastsim-fsr-viewer-entity-state/1",
+            "entity_id": entity_id,
+            "generation": generation,
+            "tick": tick,
+            "values": values,
+            "truncated": len(matching) > len(values),
+        }
+
+    def _embedded_entity_state(self, entity_id: str, *, generation: int, tick: int, limit: int) -> list[dict[str, Any]]:
+        """Read only the records at the selected clock from multiplexed observations.
+
+        Observation channels intentionally share a physical stream, so prefix-based
+        stream discovery cannot identify their owning entity.  Exact-tick scanning is
+        bounded by the caller and avoids replaying the recording from its beginning.
+        """
+
+        results: list[dict[str, Any]] = []
+        observation_streams = [stream_id for stream_id in self._streams if stream_id.startswith("observations.")]
+        with self._typed_lock:
+            replay = self._ensure_replay_locked()
+            for stream_id in observation_streams:
+                for record in replay.iter_records(stream_id, start_generation=generation, start_tick=tick):
+                    if record.ref.generation != generation or record.ref.tick > tick:
+                        break
+                    if record.ref.tick != tick:
+                        continue
+                    for item in _embedded_observation_items(record.decoded, entity_id):
+                        results.append(item)
+                        if len(results) >= limit:
+                            return results
+        return results
 
     @_leased
     def stream(self, stream_id: str) -> StreamDefinition:
@@ -381,23 +512,118 @@ class FSRDocument:
         field: str | None = None,
         query: RangeQuery | None = None,
         limit: int = 5_000,
+        pixels: int | None = None,
     ) -> dict[str, Any]:
         records = self.decoded_range(stream_id, query=query, limit=limit)
         samples: list[dict[str, Any]] = []
         for record in records:
             value: object = record.decoded
             if field:
-                value = _extract_field(value, field)
+                if field.startswith("observation:") or field.startswith("control-applied:"):
+                    value = _semantic_field(value, field)
+                    if value is _MISSING:
+                        continue
+                else:
+                    value = _extract_field(value, field)
             if isinstance(value, NumericFrame):
                 value = value.values
             samples.append({**_clock_json(record.ref), "value": to_json_value(value)})
+        if pixels is not None:
+            if type(pixels) is not int or not 16 <= pixels <= self._limits.max_page_records:
+                raise ViewerLimitError(f"series pixels must be in [16,{self._limits.max_page_records}]")
+            samples = _decimate_samples(samples, pixels)
         return {
             "schema": "fastsim-fsr-viewer-series/1",
             "stream_id": stream_id,
             "field": field,
             "samples": samples,
-            "truncated": len(samples) == limit,
+            "truncated": len(records) == limit,
+            "lod_pixels": pixels,
         }
+
+    @_leased
+    def joint_comparison(
+        self,
+        entity_id: str,
+        axis: str,
+        *,
+        query: RangeQuery | None = None,
+        limit: int = 5_000,
+        pixels: int | None = None,
+    ) -> dict[str, Any]:
+        """Align actual joint position to the applied target with zero-order hold."""
+
+        axis_index, unit = _joint_axis(self._reader.manifest, entity_id, axis)
+        if axis_index is None or unit != "rad":
+            raise ViewerInputError("joint comparison requires a declared radian control axis")
+        measured = self.numeric_series(
+            "observations.numeric",
+            field=f"observation:robot.joint_position:{axis_index}",
+            query=query,
+            limit=limit,
+            pixels=None,
+        )["samples"]
+        target = self.numeric_series(
+            "control.applied",
+            field=f"control-applied:{entity_id}:{axis}",
+            query=query,
+            limit=limit,
+            pixels=None,
+        )["samples"]
+        target_index = 0
+        current_target: float | None = None
+        aligned: list[dict[str, Any]] = []
+        for sample in measured:
+            while target_index < len(target) and _sample_clock(target[target_index]) <= _sample_clock(sample):
+                candidate = target[target_index].get("value")
+                current_target = float(candidate) if _finite_number(candidate) else None
+                target_index += 1
+            actual = sample.get("value")
+            if not _finite_number(actual):
+                continue
+            value = float(actual)
+            aligned.append(
+                {
+                    **sample,
+                    "measured": value,
+                    "target": current_target,
+                    "error": None if current_target is None else value - current_target,
+                }
+            )
+        if pixels is not None:
+            aligned = _decimate_comparison_samples(aligned, pixels)
+        return {
+            "schema": "fastsim-fsr-viewer-joint-comparison/1",
+            "entity_id": entity_id,
+            "axis": axis,
+            "unit": unit,
+            "alignment": "applied-target-zero-order-hold-at-measured-clock",
+            "samples": aligned,
+            "lod_pixels": pixels,
+        }
+
+    @_leased
+    def current_values(
+        self,
+        stream_ids: Sequence[str],
+        *,
+        query: RangeQuery,
+    ) -> dict[str, Any]:
+        """Return one bounded latest numeric value per requested visible track."""
+
+        if not stream_ids or len(stream_ids) > self._limits.max_page_records:
+            raise ViewerLimitError("current-value stream count is outside Viewer bounds")
+        values: dict[str, object] = {}
+        for stream_id in dict.fromkeys(stream_ids):
+            records = self.decoded_range(stream_id, query=query, limit=1)
+            if not records:
+                values[stream_id] = None
+                continue
+            decoded: object = records[-1].decoded
+            if isinstance(decoded, NumericFrame):
+                decoded = decoded.values
+            values[stream_id] = to_json_value(decoded)
+        return {"schema": "fastsim-fsr-viewer-current-values/1", "values": values}
 
     @_leased
     def camera_frame(
@@ -855,11 +1081,7 @@ def _validate_calibration_profile(
     near = profile.get("near_plane_m")
     far = profile.get("far_plane_m")
     fov = profile.get("horizontal_fov_degrees")
-    if (
-        not _finite_number(near)
-        or not _finite_number(far)
-        or not 0 < float(cast(Any, near)) < float(cast(Any, far))
-    ):
+    if not _finite_number(near) or not _finite_number(far) or not 0 < float(cast(Any, near)) < float(cast(Any, far)):
         raise ViewerInputError("calibration profile near/far planes are invalid")
     if not _finite_number(fov) or not 0 < float(cast(Any, fov)) < 180:
         raise ViewerInputError("calibration profile horizontal field of view is invalid")
@@ -869,13 +1091,16 @@ def _validate_calibration_profile(
     fx, skew_x, cx, skew_y, fy, cy, bottom_x, bottom_y, bottom_one = values
     if fx <= 0 or fy <= 0 or not 0 <= cx <= width or not 0 <= cy <= height:
         raise ViewerInputError("camera intrinsics focal lengths or principal point are invalid")
-    if not all(math.isclose(value, expected, abs_tol=1e-12) for value, expected in (
-        (skew_x, 0.0),
-        (skew_y, 0.0),
-        (bottom_x, 0.0),
-        (bottom_y, 0.0),
-        (bottom_one, 1.0),
-    )):
+    if not all(
+        math.isclose(value, expected, abs_tol=1e-12)
+        for value, expected in (
+            (skew_x, 0.0),
+            (skew_y, 0.0),
+            (bottom_x, 0.0),
+            (bottom_y, 0.0),
+            (bottom_one, 1.0),
+        )
+    ):
         raise ViewerInputError("camera intrinsics matrix is not canonical pinhole K")
     expected_fx = width / (2.0 * math.tan(math.radians(float(cast(Any, fov))) / 2.0))
     if not math.isclose(fx, expected_fx, rel_tol=1e-6, abs_tol=1e-6):
@@ -884,6 +1109,141 @@ def _validate_calibration_profile(
 
 def _finite_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _manifest_mappings(value: object) -> tuple[Mapping[str, Any], ...]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
+        return ()
+    return tuple(item for item in value if isinstance(item, Mapping))
+
+
+def _entity_label(entity_id: str) -> str:
+    return entity_id.rsplit(".", 1)[-1].replace("-", " ").replace("_", " ").title()
+
+
+def _observation_axis_label(key: str, component: int, controls: Sequence[Mapping[str, Any]]) -> str:
+    if key in {"robot.joint_position", "robot.joint_velocity"}:
+        axes: list[str] = []
+        for target in controls:
+            for command_space in _manifest_mappings(target.get("command_spaces")):
+                for axis in _manifest_mappings(command_space.get("axes")):
+                    name = axis.get("name")
+                    if isinstance(name, str) and name not in axes:
+                        axes.append(name)
+        if component < len(axes):
+            return axes[component]
+    return f"{key}[{component}]"
+
+
+def _embedded_observation_items(decoded: object, entity_id: str) -> list[dict[str, Any]]:
+    if not isinstance(decoded, Mapping):
+        return []
+    raw_values = decoded.get("values")
+    values = raw_values if isinstance(raw_values, Mapping) else {}
+    if not values and isinstance(raw_values, (tuple, list)):
+        values = dict(raw_values)
+    if not isinstance(values, Mapping):
+        return []
+    result: list[dict[str, Any]] = []
+    for channel, envelope in values.items():
+        if not isinstance(channel, str) or not isinstance(envelope, Mapping):
+            continue
+        embedded_entity = envelope.get("entity_id")
+        if isinstance(embedded_entity, Mapping):
+            embedded_entity = embedded_entity.get("value")
+        if embedded_entity != entity_id:
+            continue
+        result.append(
+            {
+                "channel": channel,
+                "entity_id": entity_id,
+                "unit": envelope.get("unit"),
+                "shape": to_json_value(envelope.get("shape")),
+                "value": _decode_embedded_numeric(envelope.get("value")),
+            }
+        )
+    return result
+
+
+def _decode_embedded_numeric(value: object) -> object:
+    if not isinstance(value, Mapping):
+        return to_json_value(value)
+    encoded, dtype = value.get("data"), value.get("dtype")
+    shape = value.get("shape")
+    if not isinstance(encoded, str) or dtype not in {"float64", "float32"} or not isinstance(shape, (tuple, list)):
+        return to_json_value(value)
+    if not all(type(dimension) is int and dimension >= 0 for dimension in shape):
+        return to_json_value(value)
+    count = math.prod(cast(Sequence[int], shape))
+    if count > 4_096:
+        return to_json_value(value)
+    width, code = (8, "d") if dtype == "float64" else (4, "f")
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        if len(raw) != count * width:
+            return to_json_value(value)
+        return list(struct.unpack(f"<{count}{code}", raw))
+    except (ValueError, struct.error):
+        return to_json_value(value)
+
+
+def _semantic_field(value: object, field: str) -> object:
+    if field.startswith("observation:"):
+        _, key, component_text = field.split(":", 2)
+        if not component_text.isdecimal() or not isinstance(value, Mapping):
+            return _MISSING
+        raw_values = value.get("values")
+        channels = raw_values if isinstance(raw_values, Mapping) else {}
+        if not channels and isinstance(raw_values, (tuple, list)):
+            channels = dict(raw_values)
+        envelope = channels.get(key) if isinstance(channels, Mapping) else None
+        if not isinstance(envelope, Mapping):
+            return _MISSING
+        decoded = _decode_embedded_numeric(envelope.get("value"))
+        component = int(component_text)
+        return decoded[component] if isinstance(decoded, list) and component < len(decoded) else _MISSING
+    _, entity_id, axis = field.split(":", 2)
+    if not isinstance(value, Mapping):
+        return _MISSING
+    commands = value.get("commands")
+    if not isinstance(commands, (tuple, list)):
+        return _MISSING
+    for command in commands:
+        if not isinstance(command, Mapping):
+            continue
+        resource = command.get("resource")
+        if not isinstance(resource, Mapping) or resource.get("entity_id") != entity_id:
+            continue
+        axes, values = command.get("axes"), command.get("values")
+        if isinstance(axes, (tuple, list)) and isinstance(values, (tuple, list)) and axis in axes:
+            index = axes.index(axis)
+            return values[index] if index < len(values) else _MISSING
+    return _MISSING
+
+
+def _joint_axis(manifest: Mapping[str, Any], entity_id: str, axis: str) -> tuple[int | None, str | None]:
+    axes: list[tuple[str, str | None]] = []
+    for target in _manifest_mappings(manifest.get("control_targets")):
+        if target.get("entity_id") != entity_id:
+            continue
+        for command_space in _manifest_mappings(target.get("command_spaces")):
+            if command_space.get("command_space_id") != "joint.position@1":
+                continue
+            for descriptor in _manifest_mappings(command_space.get("axes")):
+                name, units = descriptor.get("name"), descriptor.get("units")
+                unit = units[0] if isinstance(units, (tuple, list)) and units and isinstance(units[0], str) else None
+                if isinstance(name, str) and name not in [item[0] for item in axes]:
+                    axes.append((name, unit))
+    for index, (name, unit) in enumerate(axes):
+        if name == axis:
+            return index, unit
+    return None, None
+
+
+def _sample_clock(sample: Mapping[str, Any]) -> tuple[int, int]:
+    generation = sample.get("generation")
+    tick = sample.get("tick")
+    return (int(generation) if type(generation) is int else 0, int(tick) if type(tick) is int else -1)
 
 
 def _extract_field(value: object, path: str) -> object:
@@ -976,6 +1336,60 @@ def _past_query(ref: RecordRef, query: RangeQuery) -> bool:
         if query.end_sim_time_s is not None and ref.sim_time_s is not None and ref.sim_time_s > query.end_sim_time_s:
             return True
     return False
+
+
+def _decimate_samples(samples: list[dict[str, Any]], pixels: int) -> list[dict[str, Any]]:
+    """Keep a bounded visual envelope; exports always use the untouched records."""
+
+    if len(samples) <= pixels * 2:
+        return samples
+    bucket_size = len(samples) / pixels
+    result: list[dict[str, Any]] = []
+    for bucket in range(pixels):
+        start = int(bucket * bucket_size)
+        end = min(len(samples), max(start + 1, int((bucket + 1) * bucket_size)))
+        group = samples[start:end]
+        numeric = [
+            item
+            for item in group
+            if isinstance(item.get("value"), (int, float)) and not isinstance(item.get("value"), bool)
+        ]
+        if numeric:
+            result.extend(
+                (
+                    min(numeric, key=lambda item: float(cast(Any, item["value"]))),
+                    max(numeric, key=lambda item: float(cast(Any, item["value"]))),
+                )
+            )
+        else:
+            result.extend((group[0], group[-1]))
+    # Min/max envelopes must remain in recording-clock order for a Canvas polyline
+    # and for target zero-order-hold alignment in downstream consumers.
+    return sorted(result, key=_sample_clock)
+
+
+def _decimate_comparison_samples(samples: list[dict[str, Any]], pixels: int) -> list[dict[str, Any]]:
+    """Preserve extrema of measured, target, and error independently per pixel bin."""
+
+    if len(samples) <= pixels * 3:
+        return samples
+    chosen: dict[tuple[int, int], dict[str, Any]] = {}
+    bucket_size = len(samples) / pixels
+    for bucket in range(pixels):
+        start = int(bucket * bucket_size)
+        end = min(len(samples), max(start + 1, int((bucket + 1) * bucket_size)))
+        group = samples[start:end]
+        for key in ("measured", "target", "error"):
+            numeric = [item for item in group if _finite_number(item.get(key))]
+            if numeric:
+                for item in (
+                    min(numeric, key=lambda value: float(cast(Any, value[key]))),
+                    max(numeric, key=lambda value: float(cast(Any, value[key]))),
+                ):
+                    chosen[_sample_clock(item)] = item
+        chosen[_sample_clock(group[0])] = group[0]
+        chosen[_sample_clock(group[-1])] = group[-1]
+    return [chosen[key] for key in sorted(chosen)]
 
 
 __all__ = ("FSRDocument",)

@@ -29,6 +29,14 @@ def request(service: ViewerService, path: str, *, token: str | None = TOKEN) -> 
     return urllib.request.urlopen(request, timeout=5)
 
 
+def post_json(service: ViewerService, path: str, payload: object) -> urllib.response.addinfourl:
+    host, port = service.address
+    request = urllib.request.Request(f"http://{host}:{port}{path}", data=json.dumps(payload).encode(), method="POST")
+    request.add_header("X-FSR-Viewer-Token", TOKEN)
+    request.add_header("Content-Type", "application/json")
+    return urllib.request.urlopen(request, timeout=5)
+
+
 def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Path) -> None:
     document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
     service = ViewerService(document, token=TOKEN)
@@ -43,6 +51,10 @@ def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Pa
             inspect = json.load(response)
             assert inspect["integrity"]["validated"] is True
             assert response.headers.get("Access-Control-Allow-Origin") is None
+        with request(service, "/api/v1/workspace") as response:
+            workspace = json.load(response)
+            assert workspace["schema"] == "fastsim-fsr-viewer-workspace/1"
+            assert workspace["cameras"][0]["camera"] == "overview"
         with request(service, "/api/v1/timeline?generation=1&start_tick=1&end_tick=2&limit=50") as response:
             timeline = json.load(response)
             assert timeline["items"]
@@ -57,9 +69,74 @@ def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Pa
         ) as response:
             assert response.headers["Content-Disposition"].endswith('"observations_numeric.jsonl"')
             assert b"robot.joint_position" in response.read()
+        with request(service, "/api/v1/series?stream=observations.numeric&limit=20&pixels=16") as response:
+            series = json.load(response)
+            assert series["lod_pixels"] == 16
+        with request(
+            service,
+            "/api/v1/current-values?stream=observations.numeric&generation=1&start_tick=1&end_tick=1",
+        ) as response:
+            values = json.load(response)
+            assert values["values"]["observations.numeric"] is not None
     finally:
         service.close()
     assert document.closed is True
+
+
+def test_http_mp4_export_uses_atomic_exporter_before_streaming(tmp_path: Path, monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_export(document, camera, output, **kwargs):
+        del document
+        calls.append({"camera": camera, **kwargs})
+        Path(output).write_bytes(b"fake-mp4")
+        return {"output": str(output)}
+
+    monkeypatch.setattr(server_module, "export_mp4", fake_export)
+    service = ViewerService(FSRDocument.open(write_fixture(tmp_path / "run.fsr")), token=TOKEN)
+    service.start()
+    try:
+        with request(service, "/api/v1/export?format=mp4&camera=overview&generation=1&limit=2") as response:
+            assert response.headers["Content-Type"] == "video/mp4"
+            assert response.headers["Content-Disposition"].endswith('"overview.mp4"')
+            assert response.read() == b"fake-mp4"
+    finally:
+        service.close()
+    assert calls == [
+        {
+            "camera": "overview",
+            "fps": 30.0,
+            "query": server_module.RangeQuery(generation=1),
+            "limit": 2,
+            "timeout_s": 120.0,
+        }
+    ]
+
+
+def test_async_export_job_publishes_a_reopenable_fsr_subset(tmp_path: Path) -> None:
+    service = ViewerService(FSRDocument.open(write_fixture(tmp_path / "run.fsr")), token=TOKEN)
+    service.start()
+    try:
+        with post_json(
+            service,
+            "/api/v1/export-jobs",
+            {"format": "fsr", "streams": ["observations.numeric"], "generation": 1, "limit": 10},
+        ) as response:
+            job = json.load(response)
+        for _ in range(50):
+            with request(service, f"/api/v1/export-jobs/{job['id']}") as response:
+                job = json.load(response)
+            if job["status"] not in {"queued", "running"}:
+                break
+            time.sleep(0.02)
+        assert job["status"] == "completed", job
+        with request(service, f"/api/v1/export-jobs/{job['id']}/download") as response:
+            target = tmp_path / "subset.fsr"
+            target.write_bytes(response.read())
+        with FSRDocument.open(target) as subset:
+            assert subset.inspect()["counts"]["records"] == 1
+    finally:
+        service.close()
 
 
 def test_api_requires_token_and_rejects_dns_rebinding_host(tmp_path: Path) -> None:

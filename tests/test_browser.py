@@ -53,6 +53,9 @@ def test_real_browser_executes_the_packaged_ui_and_renders_a_screenshot(
     assert result.returncode == 0, result.stderr[-2_000:]
     assert "Verified offline session" in result.stdout
     assert f'data-axis="{expected_axis}"' in result.stdout
+    assert 'class="track-header-row"' in result.stdout
+    assert 'data-track="' in result.stdout
+    assert "Current cursor value" in result.stdout
     assert "Open failed" not in result.stdout
     assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert screenshot.stat().st_size > 10_000

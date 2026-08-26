@@ -28,9 +28,12 @@ def encode_rgb24_png(width: int, height: int, pixels: bytes, *, max_pixels: int)
         scanlines[target_offset : target_offset + row_bytes] = pixels[source_offset : source_offset + row_bytes]
         target_offset += row_bytes
         source_offset += row_bytes
-    return _SIGNATURE + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + _chunk(
-        b"IDAT", zlib.compress(scanlines, level=6)
-    ) + _chunk(b"IEND", b"")
+    return (
+        _SIGNATURE
+        + _chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + _chunk(b"IDAT", zlib.compress(scanlines, level=6))
+        + _chunk(b"IEND", b"")
+    )
 
 
 def _chunk(kind: bytes, payload: bytes) -> bytes:

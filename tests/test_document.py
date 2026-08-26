@@ -5,6 +5,12 @@ from pathlib import Path
 import pytest
 
 from fastsim_fsr_viewer import FSRDocument, RangeQuery, ViewerInputError, ViewerStateError
+from fastsim_fsr_viewer.document import (
+    _decimate_comparison_samples,
+    _decode_embedded_numeric,
+    _joint_axis,
+    _observation_axis_label,
+)
 
 from ._fixture import DIGEST_A, DIGEST_B, focal_from_horizontal_fov, write_fixture
 
@@ -51,6 +57,46 @@ def test_typed_numeric_control_lifecycle_and_record_reads(tmp_path: Path) -> Non
         assert value["value"]["chunk_id"] == "c1"
         lifecycle = document.decoded_range("run.lifecycle")
         assert [item.decoded["event_kind"] for item in lifecycle] == ["started", "terminal_semantic_cut"]
+
+
+def test_comparison_lod_preserves_error_extrema_and_invalid_numeric_shape_is_safe() -> None:
+    samples = [
+        {"generation": 1, "tick": tick, "measured": float(tick), "target": 0.0, "error": float(tick)}
+        for tick in range(20)
+    ]
+    samples[9]["error"] = -99.0
+    samples[10]["measured"] = 99.0
+    result = _decimate_comparison_samples(samples, pixels=2)
+    assert any(item["error"] == -99.0 for item in result)
+    assert any(item["measured"] == 99.0 for item in result)
+    assert [item["tick"] for item in result] == sorted(item["tick"] for item in result)
+    assert _decode_embedded_numeric({"data": "", "dtype": "float64", "shape": ["bad"]}) == {
+        "data": "",
+        "dtype": "float64",
+        "shape": ["bad"],
+    }
+
+
+def test_manifest_axis_lookup_is_dynamic_for_multiple_non_panda_robots() -> None:
+    manifest = {
+        "control_targets": [
+            {
+                "entity_id": "robots.alpha",
+                "command_spaces": [
+                    {"command_space_id": "joint.position@1", "axes": [{"name": "alpha_shoulder", "units": ["rad"]}]}
+                ],
+            },
+            {
+                "entity_id": "robots.beta",
+                "command_spaces": [
+                    {"command_space_id": "joint.position@1", "axes": [{"name": "beta_wrist", "units": ["rad"]}]}
+                ],
+            },
+        ]
+    }
+    assert _joint_axis(manifest, "robots.alpha", "alpha_shoulder") == (0, "rad")
+    assert _joint_axis(manifest, "robots.beta", "beta_wrist") == (0, "rad")
+    assert _observation_axis_label("robot.joint_position", 0, manifest["control_targets"]) == "alpha_shoulder"
 
 
 def test_camera_frame_and_dynamic_record_level_calibration(tmp_path: Path) -> None:

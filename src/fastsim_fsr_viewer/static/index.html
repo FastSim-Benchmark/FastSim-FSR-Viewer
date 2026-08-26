@@ -1,122 +1,191 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>FastSim FSR Viewer</title>
-  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
-  <link rel="stylesheet" href="/assets/styles.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <div class="mark" aria-hidden="true">F</div>
-      <div>
-        <div class="eyebrow">FASTSIM DATA PLANE</div>
-        <h1>FSR Viewer</h1>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>FastSim FSR Viewer Workbench</title>
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/assets/styles.css" />
+    <link rel="stylesheet" href="/assets/workbench.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="mark">F</div>
+        <div>
+          <div class="eyebrow">FASTSIM · OFFLINE RECORDING</div>
+          <h1>FSR Workbench</h1>
+        </div>
       </div>
-    </div>
-    <div class="top-actions">
-      <span id="health" class="health"><i></i>Connecting</span>
-      <button id="exit" class="ghost">Close viewer</button>
-    </div>
-  </header>
-
-  <main class="shell">
-    <aside class="sidebar">
-      <section class="file-card">
-        <div class="file-icon">FSR</div>
-        <div class="file-copy">
-          <strong id="file-name">Opening recording…</strong>
-          <span id="file-size">—</span>
+      <div class="session">
+        <span id="health" class="health"><i></i>Connecting</span
+        ><span id="cursor-readout">—</span
+        ><button id="exit" class="ghost">Close</button>
+      </div>
+    </header>
+    <main class="app-shell">
+      <aside class="left-rail">
+        <section class="file-card">
+          <div class="file-icon">FSR</div>
+          <div class="file-copy">
+            <strong id="file-name">Opening…</strong
+            ><span id="file-size">—</span>
+          </div>
+        </section>
+        <div class="rail-title">
+          <span>STREAMS</span><button id="select-all" class="tiny">All</button>
         </div>
-      </section>
-
-      <nav class="nav-tabs" aria-label="Inspector sections">
-        <button class="nav-tab active" data-tab="streams">Streams</button>
-        <button class="nav-tab" data-tab="manifest">Manifest</button>
-        <button class="nav-tab" data-tab="integrity">Integrity</button>
-      </nav>
-
-      <section id="streams-panel" class="tab-panel active">
-        <div class="filter-row">
-          <input id="stream-filter" type="search" placeholder="Filter streams" autocomplete="off">
-          <button id="select-all" class="icon-button" title="Select all streams">All</button>
-        </div>
+        <input
+          id="stream-filter"
+          type="search"
+          placeholder="Filter tracks"
+          autocomplete="off"
+        />
         <div id="stream-list" class="stream-list"></div>
-      </section>
-      <section id="manifest-panel" class="tab-panel">
-        <pre id="manifest"></pre>
-      </section>
-      <section id="integrity-panel" class="tab-panel">
-        <div id="integrity"></div>
-      </section>
-    </aside>
-
-    <section class="workspace">
-      <div class="summary-grid">
-        <article class="metric"><span>Integrity</span><strong id="metric-integrity">—</strong></article>
-        <article class="metric"><span>Records</span><strong id="metric-records">—</strong></article>
-        <article class="metric"><span>Streams</span><strong id="metric-streams">—</strong></article>
-        <article class="metric"><span>Gaps</span><strong id="metric-gaps">—</strong></article>
-      </div>
-
-      <div class="upper-grid">
-        <article class="panel camera-panel">
+        <details>
+          <summary>Manifest & integrity</summary>
+          <pre id="manifest"></pre>
+        </details>
+      </aside>
+      <section class="workbench">
+        <details class="session-info">
+          <summary>
+            Session info · <span id="metric-integrity">—</span> ·
+            <span id="metric-records">—</span> records ·
+            <span id="metric-cameras">—</span> cameras ·
+            <span id="selection-readout">All</span>
+          </summary>
+          <div class="metrics">
+            <article>
+              <span>Integrity</span><strong id="session-integrity">—</strong>
+            </article>
+            <article>
+              <span>Records</span><strong id="session-records">—</strong>
+            </article>
+            <article>
+              <span>Cameras</span><strong id="session-cameras">—</strong>
+            </article>
+          </div>
+        </details>
+        <div class="workspace-grid">
+          <article class="panel camera-panel">
+            <div class="panel-head">
+              <div>
+                <span class="eyebrow">SYNCHRONIZED VIEWPORTS</span>
+                <h2>Camera workspace</h2>
+              </div>
+              <div class="camera-actions">
+                <button id="camera-all" class="tiny">All</button
+                ><button id="camera-single" class="tiny ghost">Single</button
+                ><select
+                  id="camera-picker"
+                  multiple
+                  aria-label="Visible cameras"
+                ></select>
+              </div>
+            </div>
+            <div id="camera-grid" class="camera-grid">
+              <div class="empty">No RGB cameras in this FSR.</div>
+            </div>
+          </article>
+          <aside class="panel scene-panel">
+            <div class="panel-head">
+              <div>
+                <span class="eyebrow">SCENE INSPECTOR</span>
+                <h2>Hierarchy</h2>
+              </div>
+            </div>
+            <div id="hierarchy" class="hierarchy"></div>
+            <div class="state-head">
+              <span>FRAME STATE</span><span id="state-clock">—</span>
+            </div>
+            <pre id="entity-state">Select an entity.</pre>
+          </aside>
+        </div>
+        <article class="panel curve-panel">
           <div class="panel-head">
-            <div><span class="eyebrow">SYNCHRONIZED MEDIA</span><h2>Scene camera</h2></div>
-            <select id="camera-select" aria-label="Camera"></select>
+            <div>
+              <span class="eyebrow">NUMERIC TELEMETRY</span>
+              <h2>Linked curves</h2>
+            </div>
+            <div class="curve-actions">
+              <select
+                id="curve-picker"
+                multiple
+                aria-label="Visible numeric channels"
+              ></select
+              ><button id="curve-fit" class="tiny">Fit</button>
+            </div>
           </div>
-          <div class="camera-stage">
-            <canvas id="camera-canvas" width="1280" height="720"></canvas>
-            <div id="camera-empty" class="empty-state">No camera stream selected</div>
-            <div class="frame-chip"><span id="frame-clock">generation — · tick —</span></div>
-          </div>
-          <div class="camera-controls">
-            <label>Generation <input id="generation" type="number" min="0" value="0"></label>
-            <label>Tick <input id="frame-tick" type="number" min="0" value="0"></label>
-            <button id="load-frame">Load frame</button>
-            <button id="show-calibration" class="ghost">Calibration</button>
-            <button id="save-frame" class="ghost">PNG</button>
-          </div>
+          <canvas
+            id="curve-canvas"
+            height="180"
+            aria-label="Numeric curves"
+          ></canvas>
+          <div id="curve-legend" class="legend"></div>
         </article>
-
-        <article class="panel detail-panel">
-          <div class="panel-head">
-            <div><span class="eyebrow">RECORD INSPECTOR</span><h2>Selected value</h2></div>
-            <span id="detail-kind" class="kind-pill">none</span>
-          </div>
-          <pre id="detail">Select a point on the timeline.</pre>
-        </article>
+      </section>
+    </main>
+    <section class="timeline-dock">
+      <div class="transport">
+        <button id="jump-in" class="icon" title="Jump to In">|◀</button
+        ><button id="prev-frame" class="icon" title="Previous frame">◀</button
+        ><button id="play" class="play">▶</button
+        ><button id="next-frame" class="icon" title="Next frame">▶</button
+        ><button id="jump-out" class="icon" title="Jump to Out">▶|</button
+        ><select id="play-mode" aria-label="Playback range">
+          <option value="all">Full recording</option>
+          <option value="selection">Selection once</option>
+          <option value="loop">Selection loop</option></select
+        ><label
+          >Speed
+          <select id="play-rate">
+            <option value="0.25">¼×</option>
+            <option value="1" selected>1×</option>
+            <option value="2">2×</option>
+            <option value="4">4×</option>
+          </select></label
+        >
       </div>
-
-      <article class="panel timeline-panel">
-        <div class="panel-head timeline-head">
-          <div><span class="eyebrow">GLOBAL RECORD ORDER</span><h2>Synchronized timeline</h2></div>
-          <div class="range-controls">
-            <label>Start s <input id="start-time" type="number" min="0" step="0.01" placeholder="0"></label>
-            <label>End s <input id="end-time" type="number" min="0" step="0.01" placeholder="end"></label>
-            <button id="refresh">Apply range</button>
-          </div>
+      <div class="timeline-toolbar">
+        <span id="timeline-status">Loading tracks…</span>
+        <div id="track-groups" aria-label="Track groups"></div>
+        <div>
+          <button id="snap" class="tiny active">Snap: events</button
+          ><button id="select-range" class="tiny">Select all</button
+          ><button id="clear-range" class="tiny ghost">Clear In/Out</button
+          ><button id="zoom-out" class="tiny ghost">−</button
+          ><button id="zoom-in" class="tiny ghost">+</button>
         </div>
-        <div class="legend">
-          <span class="control">Control</span><span class="observation">Observation</span>
-          <span class="media">Camera</span><span class="event">Events</span>
-          <span class="gap">Gap</span>
+      </div>
+      <div id="timeline-wrap" class="timeline-wrap">
+        <div
+          id="track-headers"
+          class="track-headers"
+          aria-label="Timeline track headers"
+        ></div>
+        <canvas
+          id="timeline"
+          height="210"
+          aria-label="Editable recording timeline"
+        ></canvas>
+      </div>
+      <div class="timeline-footer">
+        <span id="in-out-readout">In — · Out —</span
+        ><span
+          >Drag empty space to create a selection · drag handles to trim · mouse
+          wheel zoom · shift-drag pan</span
+        >
+        <div>
+          <button id="export-json" class="tiny ghost">JSONL</button
+          ><button id="export-csv" class="tiny ghost">CSV</button
+          ><button id="export-fsr" class="tiny ghost">FSR</button
+          ><button id="export-bundle" class="tiny ghost">Bundle</button
+          ><button id="export-mp4" class="tiny ghost">MP4</button>
         </div>
-        <canvas id="timeline" height="260" aria-label="Recording timeline"></canvas>
-        <div class="timeline-footer">
-          <span id="timeline-status">No range loaded</span>
-          <div>
-            <button id="export-json" class="ghost">JSONL</button>
-            <button id="export-csv" class="ghost">CSV</button>
-          </div>
-        </div>
-      </article>
+      </div>
     </section>
-  </main>
-
-  <div id="toast" role="status" aria-live="polite"></div>
-  <script src="/assets/app.js"></script>
-</body>
+    <div id="toast" role="status" aria-live="polite"></div>
+    <script type="module" src="/assets/app.js"></script>
+  </body>
 </html>

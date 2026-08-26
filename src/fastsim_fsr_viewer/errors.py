@@ -19,4 +19,3 @@ class ViewerExportError(ViewerError):
 
 class ViewerStateError(ViewerError):
     """An operation was attempted after the document or server closed."""
-

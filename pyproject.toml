@@ -4,15 +4,15 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim-fsr-viewer"
-version = "0.1.0a2"
+version = "0.1.0a3"
 description = "Simulator-free desktop and browser viewer for FastSim FSR recordings"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "LicenseRef-Pending"
 authors = [{ name = "Hofee", email = "lexhofee@gmail.com" }]
 dependencies = [
-  "fastsim-plugin-replay==0.2.8",
-  "fastsim-recording-format==0.1.1",
+  "fastsim-plugin-replay==0.2.10",
+  "fastsim-recording-format==0.2.0",
 ]
 
 [project.optional-dependencies]
