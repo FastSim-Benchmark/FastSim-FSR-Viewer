@@ -7,6 +7,7 @@
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/styles.css" />
     <link rel="stylesheet" href="/assets/workbench.css" />
+    <link rel="stylesheet" href="/assets/studio.css" />
   </head>
   <body>
     <header class="topbar">
@@ -64,27 +65,53 @@
         </div>
 
         <div id="workspace-grid" class="workspace-grid">
-          <div id="viewport-stack" class="viewport-stack">
-            <div class="tabs workspace-tabs" role="tablist" aria-label="Workspace view">
-              <button id="view-tab-cameras" role="tab" aria-selected="true" aria-controls="camera-panel" type="button">Cameras</button>
-              <button id="view-tab-curves" role="tab" aria-selected="false" aria-controls="curve-panel" type="button">Curves</button>
+          <div id="viewport-stack" class="viewport-stack" data-view-mode="cameras">
+            <div class="view-modes workspace-tabs" aria-label="Workspace view">
+              <button id="view-mode-cameras" class="active" aria-pressed="true" type="button">Camera</button>
+              <button id="view-mode-curves" aria-pressed="false" type="button">Curves</button>
+              <button id="view-mode-both" aria-pressed="false" type="button">Both</button>
             </div>
 
-            <article id="camera-panel" class="panel tab-pane view-pane" role="tabpanel" aria-labelledby="view-tab-cameras">
-              <div class="panel-tools camera-actions">
-                <button id="camera-all" class="tiny" type="button">All</button>
-                <button id="camera-single" class="tiny ghost" type="button">Single</button>
-                <select id="camera-picker" multiple aria-label="Visible cameras"></select>
+            <article id="camera-panel" class="panel view-pane" aria-label="Camera views">
+              <div class="panel-tools">
+                <strong class="panel-title">Camera monitor</strong>
+                <div class="camera-actions panel-actions">
+                  <button id="camera-all" class="tiny" type="button">All</button>
+                  <button id="camera-single" class="tiny ghost" type="button">Single</button>
+                  <details id="camera-picker" class="multi-picker">
+                    <summary id="camera-picker-label">Cameras</summary>
+                    <div id="camera-picker-options" class="multi-picker-options"></div>
+                  </details>
+                </div>
               </div>
               <div id="camera-grid" class="camera-grid">
                 <div class="empty">No RGB cameras.</div>
               </div>
             </article>
 
-            <article id="curve-panel" class="panel tab-pane view-pane" role="tabpanel" aria-labelledby="view-tab-curves" hidden>
-              <div class="panel-tools curve-actions">
-                <select id="curve-picker" multiple aria-label="Visible numeric channels"></select>
-                <button id="curve-fit" class="tiny" type="button">Fit</button>
+            <button
+              id="camera-curve-splitter"
+              class="splitter splitter-horizontal"
+              type="button"
+              role="separator"
+              aria-label="Resize camera and curve panels"
+              aria-orientation="horizontal"
+              aria-controls="camera-panel curve-panel"
+              aria-valuemin="120"
+              aria-valuenow="320"
+              hidden
+            ></button>
+
+            <article id="curve-panel" class="panel view-pane" aria-label="Numeric curves" hidden>
+              <div class="panel-tools">
+                <strong class="panel-title">Curve editor</strong>
+                <div class="curve-actions panel-actions">
+                  <details id="curve-picker" class="multi-picker">
+                    <summary id="curve-picker-label">Curves</summary>
+                    <div id="curve-picker-options" class="multi-picker-options"></div>
+                  </details>
+                  <button id="curve-fit" class="tiny" type="button">Fit</button>
+                </div>
               </div>
               <canvas id="curve-canvas" height="180" aria-label="Numeric curves"></canvas>
               <div id="curve-tooltip" class="curve-tooltip" role="status" hidden></div>
@@ -177,7 +204,10 @@
       </div>
 
       <div class="timeline-toolbar">
-        <span id="timeline-status">Loading…</span>
+        <div class="timeline-summary">
+          <strong>Timeline</strong>
+          <span id="timeline-status">Loading…</span>
+        </div>
         <div id="track-groups" aria-label="Track groups"></div>
         <div>
           <select id="axis-mode" aria-label="Timeline scale">
@@ -186,7 +216,7 @@
           </select>
           <button id="zoom-fit" class="tiny ghost" type="button">Fit</button>
           <button id="zoom-out" class="tiny ghost" type="button" aria-label="Zoom out">−</button>
-          <input id="timeline-zoom" type="range" min="1" max="128" step="0.25" value="1" aria-label="Timeline zoom" />
+          <input id="timeline-zoom" type="range" min="1" max="1" step="0.25" value="1" aria-label="Timeline zoom" />
           <button id="zoom-in" class="tiny ghost" type="button" aria-label="Zoom in">+</button>
         </div>
       </div>

@@ -4,15 +4,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fastsim-fsr-viewer"
-version = "0.1.0a7"
+version = "0.1.0a10"
 description = "Simulator-free desktop and browser viewer for FastSim FSR recordings"
 readme = "README.md"
 requires-python = ">=3.11,<3.13"
 license = "LicenseRef-Pending"
 authors = [{ name = "Hofee", email = "lexhofee@gmail.com" }]
 dependencies = [
-  "fastsim-plugin-replay==0.2.10",
-  "fastsim-recording-format==0.2.0",
+  "fastsim-recording-format[images]==0.2.2",
 ]
 
 [project.optional-dependencies]
@@ -56,4 +55,4 @@ select = ["B", "E", "F", "I", "SIM", "UP"]
 python_version = "3.11"
 strict = true
 packages = ["fastsim_fsr_viewer"]
-mypy_path = ["src", "../fastsim-plugins/packages/fastsim-recording-format/src", "../fastsim-plugins/packages/fastsim-plugin-replay/src"]
+mypy_path = ["src", "../fastsim-plugins/packages/fastsim-recording-format/src"]

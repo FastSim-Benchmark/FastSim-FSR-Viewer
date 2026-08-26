@@ -3,12 +3,20 @@ from __future__ import annotations
 import json
 import math
 import struct
+from io import BytesIO
 from pathlib import Path
 
 from fastsim_recording_format import FSRWriter, GapRecord
+from PIL import Image
 
 DIGEST_A = "a" * 64
 DIGEST_B = "b" * 64
+COMPRESSED_RGB_FAILURES = (
+    ("malformed", "payload is invalid"),
+    ("wrong_format", "codec received"),
+    ("dimensions", "dimensions"),
+    ("mode", "mode must be RGB"),
+)
 
 
 def write_fixture(
@@ -18,7 +26,15 @@ def write_fixture(
     omit_second_pose: bool = False,
     second_profile_overrides: dict[str, object] | None = None,
     second_focal_override: float | None = None,
+    rgb_encoding: str = "raw",
+    rgb_defect: str | None = None,
 ) -> Path:
+    if rgb_encoding not in {"raw", "jpeg", "png"}:
+        raise ValueError("rgb_encoding must be 'raw', 'jpeg', or 'png'")
+    if rgb_defect not in {None, "malformed", "wrong_format", "dimensions", "mode"}:
+        raise ValueError("rgb_defect is not supported")
+    if rgb_defect is not None and rgb_encoding == "raw":
+        raise ValueError("rgb_defect requires a compressed RGB encoding")
     profile_a = calibration_profile(320, 180, 70.0, DIGEST_A)
     profile_b = calibration_profile(320, 180, 65.0, DIGEST_B)
     if second_profile_overrides:
@@ -89,12 +105,17 @@ def write_fixture(
             "color_space": "srgb",
             "kind": "media",
         }
+        media_type, payload_codec = {
+            "raw": ("image/rgb", "rgb24-srgb"),
+            "jpeg": ("image/jpeg", "jpeg-rgb24-srgb"),
+            "png": ("image/png", "png-rgb24-srgb"),
+        }[rgb_encoding]
         writer.define_stream(
             "cameras.overview.rgb",
             "sensor.camera.rgb/1",
             required=False,
-            media_type="image/rgb",
-            payload_codec="rgb24-srgb",
+            media_type=media_type,
+            payload_codec=payload_codec,
             attributes=camera_attributes,
         )
         define_calibration(writer, "intrinsics", "sensor.camera.intrinsics/1", [3, 3], DIGEST_A)
@@ -144,7 +165,7 @@ def write_fixture(
             "cameras.overview.rgb",
             0,
             0.0,
-            rgb(320, 180, 20),
+            encoded_rgb(320, 180, 20, rgb_encoding, defect=rgb_defect),
             attributes={"camera": "overview", "camera_role": "rgb", "calibration_digest": DIGEST_A},
         )
         write(
@@ -187,7 +208,7 @@ def write_fixture(
             "cameras.overview.rgb",
             2,
             2 / 60,
-            rgb(320, 180, 90),
+            encoded_rgb(320, 180, 90, rgb_encoding, defect=rgb_defect),
             attributes={"camera": "overview", "camera_role": "rgb", "calibration_digest": second_digest},
         )
         write_calibration(
@@ -310,6 +331,28 @@ def encoded(value: object) -> bytes:
 def rgb(width: int, height: int, offset: int) -> bytes:
     pixel = bytes((offset % 256, (offset + 40) % 256, (offset + 90) % 256))
     return pixel * (width * height)
+
+
+def encoded_rgb(width: int, height: int, offset: int, encoding: str, *, defect: str | None = None) -> bytes:
+    raw = rgb(width, height, offset)
+    if encoding == "raw":
+        return raw
+    if defect == "malformed":
+        return b"not-a-valid-compressed-image"
+    actual_encoding = ({"jpeg": "png", "png": "jpeg"}[encoding] if defect == "wrong_format" else encoding)
+    actual_width = width - 1 if defect == "dimensions" else width
+    actual_height = height
+    mode = "L" if defect == "mode" else "RGB"
+    pixels = bytes([offset % 256]) * (actual_width * actual_height) if mode == "L" else rgb(
+        actual_width, actual_height, offset
+    )
+    output = BytesIO()
+    with Image.frombytes(mode, (actual_width, actual_height), pixels) as image:
+        if actual_encoding == "jpeg":
+            image.save(output, format="JPEG", quality=92, subsampling=0)
+        else:
+            image.save(output, format="PNG")
+    return output.getvalue()
 
 
 def write_bulk_observation_fixture(path: Path, *, count: int, value_bytes: int) -> Path:

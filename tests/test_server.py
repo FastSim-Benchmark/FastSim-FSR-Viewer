@@ -16,7 +16,7 @@ from fastsim_fsr_viewer import FSRDocument
 from fastsim_fsr_viewer import server as server_module
 from fastsim_fsr_viewer.server import ViewerService
 
-from ._fixture import DIGEST_B, write_bulk_observation_fixture, write_fixture
+from ._fixture import COMPRESSED_RGB_FAILURES, DIGEST_B, write_bulk_observation_fixture, write_fixture
 
 TOKEN = "t" * 43
 
@@ -98,6 +98,44 @@ def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Pa
     finally:
         service.close()
     assert document.closed is True
+
+
+@pytest.mark.parametrize("encoding", ("jpeg", "png"))
+@pytest.mark.parametrize(("defect", "codec_detail"), COMPRESSED_RGB_FAILURES)
+def test_compressed_camera_decode_failure_is_a_structured_http_response_and_service_stays_connected(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    encoding: str,
+    defect: str,
+    codec_detail: str,
+) -> None:
+    source = write_fixture(
+        tmp_path / f"{encoding}-{defect}.fsr",
+        rgb_encoding=encoding,
+        rgb_defect=defect,
+    )
+    service = ViewerService(FSRDocument.open(source), token=TOKEN)
+    service.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact")
+        error = caught.value
+        try:
+            assert error.code == 422
+            payload = json.load(error)
+        finally:
+            error.close()
+        assert payload["error"]["code"] == "VIEWER_ERROR"
+        assert "typed payload could not be decoded safely" in payload["error"]["message"]
+        assert codec_detail in payload["error"]["message"]
+
+        with request(service, "/api/v1/health") as response:
+            assert response.status == 200
+            assert json.load(response)["status"] == "ok"
+    finally:
+        service.close()
+
+    assert "Traceback" not in capsys.readouterr().err
 
 
 def test_http_mp4_export_uses_atomic_exporter_before_streaming(tmp_path: Path, monkeypatch) -> None:

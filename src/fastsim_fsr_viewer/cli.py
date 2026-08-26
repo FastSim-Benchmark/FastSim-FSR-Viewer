@@ -8,12 +8,14 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import webbrowser
 from collections.abc import Sequence
 from importlib.resources import files
 from pathlib import Path
 
 from . import __version__
+from .cache import PreparedFrameCache
 from .document import FSRDocument
 from .errors import ViewerError, ViewerStateError
 from .exporter import export_csv, export_jsonl, export_mp4, export_png
@@ -57,6 +59,20 @@ def _parser(prog: str = "fsr_viewer") -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", help="loopback address only")
     serve.add_argument("--port", type=int, default=0, help="0 chooses an available port")
     serve.add_argument("--no-browser", action="store_true")
+    serve.add_argument("--cache-dir", type=Path, help="prepared-frame cache directory (defaults to XDG cache)")
+    serve.add_argument("--rebuild-cache", action="store_true", help="discard and rebuild this FSR's prepared frames")
+    serve.add_argument(
+        "--no-prepare-cache",
+        action="store_true",
+        help="skip startup preparation (advanced; interactive frame reads may be slower)",
+    )
+    serve.add_argument("--cache-workers", type=int, default=4, help="PNG preparation workers, from 1 to 32")
+    serve.add_argument(
+        "--cache-max-bytes",
+        type=int,
+        default=32 << 30,
+        help="hard maximum for the current prepared namespace and retained cache",
+    )
     _file_limit(serve)
     serve.set_defaults(handler=_serve)
 
@@ -127,9 +143,43 @@ def _inspect(parsed: argparse.Namespace) -> int:
 
 
 def _serve(parsed: argparse.Namespace) -> int:
+    if not 1 <= parsed.cache_workers <= 32:
+        raise ValueError("--cache-workers must be in [1,32]")
+    if parsed.cache_max_bytes < 0:
+        raise ValueError("--cache-max-bytes must be non-negative")
+    print(f"Validating FSR: {parsed.file}", flush=True)
+    validation_started = time.perf_counter()
     document = FSRDocument.open(parsed.file, limits=_limits(parsed))
+    validation_s = time.perf_counter() - validation_started
     service: ViewerService | None = None
     try:
+        print(f"Validated FSR in {validation_s:.2f}s", flush=True)
+        if not parsed.no_prepare_cache:
+            cache = PreparedFrameCache(parsed.cache_dir)
+            preparation_started = time.perf_counter()
+            last_percent = -5
+
+            def progress(completed: int, total: int, stage: str) -> None:
+                nonlocal last_percent
+                percent = 100 if total == 0 else int(completed * 100 / total)
+                if stage in {"reused", "complete"} or percent >= last_percent + 5:
+                    print(f"Preparing camera cache: {completed}/{total} ({percent}%)", flush=True)
+                    last_percent = percent
+
+            report = document.prepare_frame_cache(
+                cache,
+                rebuild=parsed.rebuild_cache,
+                workers=parsed.cache_workers,
+                max_namespace_bytes=parsed.cache_max_bytes,
+                progress=progress,
+            )
+            preparation_s = time.perf_counter() - preparation_started
+            cache.cleanup(parsed.cache_max_bytes, protected_file_sha256=document.file_sha256)
+            disposition = "reused" if report["reused"] else f"generated {report['generated_entries']} frames"
+            print(
+                f"Camera cache {disposition} in {preparation_s:.2f}s: {report['cache_root']}",
+                flush=True,
+            )
         service = ViewerService(document, host=parsed.host, port=parsed.port)
         print(f"FSR Viewer: {service.url}", flush=True)
         if not parsed.no_browser:

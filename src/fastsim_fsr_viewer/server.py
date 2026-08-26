@@ -37,6 +37,7 @@ _ASSETS = {
     "/assets/export-jobs.js": ("export-jobs.js", "text/javascript; charset=utf-8"),
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/assets/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
+    "/assets/studio.css": ("studio.css", "text/css; charset=utf-8"),
     "/assets/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 _HTTP_SPOOL_MEMORY_BYTES = 1 << 20

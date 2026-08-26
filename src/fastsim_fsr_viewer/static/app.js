@@ -14,10 +14,13 @@ const ROW_H = 38,
   RULER_H = 25,
   PLOT_PAD = 12,
   MAX_ROWS = 128,
-  FRAME_CACHE_BYTES = 20 * 1024 * 1024,
+  FRAME_CACHE_BYTES = 64 * 1024 * 1024,
   BLOB_CACHE_BYTES = 32 * 1024 * 1024,
-  FRAME_PREFETCH_COUNT = 4,
+  FRAME_PREFETCH_COUNT = 8,
   FRAME_PREFETCH_CONCURRENCY = 2,
+  PLAYBACK_PREBUFFER_FRAMES = 4,
+  TIMELINE_POINTS_PER_STREAM = 100,
+  MIN_VISIBLE_TIMELINE_FRAMES = 100,
   LAYOUT_STORAGE_KEY = "fastsim-fsr-viewer.layout.v1";
 const state = {
   streams: [],
@@ -25,6 +28,9 @@ const state = {
   workspace: null,
   timeline: [],
   timelineByStream: new Map(),
+  timelineRequestSerial: 0,
+  timelineAbort: null,
+  timelineRefreshTimer: null,
   frameClocks: [],
   frameIndex: new Map(),
   clockDomain: null,
@@ -43,6 +49,7 @@ const state = {
   dragging: null,
   zoom: 1,
   viewStart: null,
+  viewMode: "cameras",
   visibleCameras: new Set(),
   cache: new Map(),
   cacheBytes: 0,
@@ -81,9 +88,7 @@ const state = {
   currentValuesPending: false,
   playing: false,
   playTimer: null,
-  playbackStart: 0,
-  playbackOrigin: 0,
-  playbackPaint: 0,
+  playbackToken: 0,
   groupOpen: new Set([
     "Robots",
     "Objects",
@@ -270,18 +275,35 @@ function renderStreams() {
     });
 }
 function renderCameraPicker() {
-  const pick = $("camera-picker");
-  pick.replaceChildren();
-  state.cameras.forEach((camera) =>
-    pick.add(
-      new Option(
-        `${camera.camera} · ${camera.frame_count}`,
-        camera.camera,
-        state.visibleCameras.has(camera.camera),
-        state.visibleCameras.has(camera.camera),
-      ),
-    ),
-  );
+  const options = $("camera-picker-options"),
+    count = state.visibleCameras.size;
+  options.replaceChildren();
+  state.cameras.forEach((camera) => {
+    const option = document.createElement("label"),
+      check = document.createElement("input"),
+      text = document.createElement("span");
+    option.className = "multi-picker-option";
+    check.type = "checkbox";
+    check.checked = state.visibleCameras.has(camera.camera);
+    check.setAttribute("aria-label", `Show camera ${camera.camera}`);
+    check.onchange = () => {
+      check.checked
+        ? state.visibleCameras.add(camera.camera)
+        : state.visibleCameras.delete(camera.camera);
+      renderCameraPicker();
+      requestFrames();
+    };
+    text.textContent = `${camera.camera} · ${camera.frame_count} frames`;
+    text.title = camera.camera;
+    option.append(check, text);
+    options.append(option);
+  });
+  $("camera-picker-label").textContent =
+    count === state.cameras.length && count
+      ? `All cameras (${count})`
+      : count
+        ? `${count} camera${count === 1 ? "" : "s"}`
+        : "No cameras";
 }
 function renderHierarchy() {
   const root = $("hierarchy");
@@ -321,6 +343,10 @@ function renderHierarchy() {
 }
 
 async function refreshTimeline() {
+  const serial = ++state.timelineRequestSerial;
+  state.timelineAbort?.abort();
+  const controller = new AbortController();
+  state.timelineAbort = controller;
   if (!state.selected.size) {
     state.timeline = [];
     state.timelineByStream = new Map();
@@ -333,13 +359,52 @@ async function refreshTimeline() {
     syncCursor();
     return;
   }
-  const query = new URLSearchParams({
-    points_per_stream: "768",
-    include_gaps: "true",
-  });
-  if (state.selected.size && state.selected.size !== state.streams.length)
-    state.selected.forEach((id) => query.append("stream", id));
-  const data = await getJSON(`/api/v1/timeline-overview?${query}`);
+  const ranges = state.clockDomain && state.zoom > 1 ? visibleTimelineRanges() : [],
+    queries = (ranges.length ? ranges : [null]).map((range) => {
+      const query = new URLSearchParams({
+        points_per_stream: String(TIMELINE_POINTS_PER_STREAM),
+        include_gaps: "true",
+      });
+      if (state.selected.size !== state.streams.length)
+        state.selected.forEach((id) => query.append("stream", id));
+      if (range) {
+        query.set("generation", String(range.generation));
+        if (state.axisMode === "frame_id") {
+          query.set("start_tick", String(range.start));
+          query.set("end_tick", String(range.end));
+        } else {
+          query.set("start_time", String(range.start));
+          query.set("end_time", String(range.end));
+        }
+      }
+      return query;
+    });
+  let pages;
+  try {
+    pages = await Promise.all(
+      queries.map((query) =>
+        api(`/api/v1/timeline-overview?${query}`, {
+          signal: controller.signal,
+        }).then((response) => response.json()),
+      ),
+    );
+  } catch (error) {
+    if (error?.name === "AbortError") return;
+    throw error;
+  }
+  if (serial !== state.timelineRequestSerial) return;
+  const merged = pages.flatMap((page) => page.items),
+    items = limitTimelinePoints(merged, TIMELINE_POINTS_PER_STREAM),
+    data = {
+      items,
+      source_record_count: pages.reduce(
+        (total, page) =>
+          total + (page.source_record_count ?? page.items.length),
+        0,
+      ),
+      sampled: pages.some((page) => page.sampled) || items.length < merged.length,
+      domain: pages[0]?.domain || state.clockDomain,
+    };
   state.timeline = data.items;
   state.timelineByStream = new Map();
   state.timeline.forEach((item) => {
@@ -351,6 +416,7 @@ async function refreshTimeline() {
   state.frameDomains = data.domain?.generations || [];
   state.simDomains = data.domain?.generations || [];
   buildFrameClockIndex();
+  updateTimelineZoomControls();
   if (
     state.axisMode === "sim_time" &&
     !state.timeline.some((item) => Number.isFinite(item.sim_time_s))
@@ -371,6 +437,69 @@ async function refreshTimeline() {
   renderTrackHeaders();
   drawTimeline();
   syncCursor();
+}
+
+function visibleTimelineRanges() {
+  const a = axis(),
+    domains = state.axisMode === "frame_id" ? state.frameDomains : state.simDomains,
+    ranges = [];
+  domains.forEach((domain) => {
+    const domainStart =
+        state.axisMode === "frame_id" ? domain.offset : domain.time_offset_s,
+      domainLength =
+        state.axisMode === "frame_id"
+          ? domain.max_tick - domain.min_tick
+          : domain.max_sim_time_s - domain.min_sim_time_s,
+      domainEnd = domainStart + domainLength;
+    if (
+      !Number.isFinite(domainStart) ||
+      !Number.isFinite(domainLength) ||
+      domainEnd < a.start ||
+      domainStart > a.end
+    )
+      return;
+    const localMinimum =
+        state.axisMode === "frame_id" ? domain.min_tick : domain.min_sim_time_s,
+      localStart = localMinimum + Math.max(0, a.start - domainStart),
+      localEnd = localMinimum + Math.min(domainLength, a.end - domainStart);
+    ranges.push({
+      generation: domain.generation,
+      start:
+        state.axisMode === "frame_id" ? Math.floor(localStart) : localStart,
+      end: state.axisMode === "frame_id" ? Math.ceil(localEnd) : localEnd,
+    });
+  });
+  return ranges;
+}
+
+function evenlySample(items, limit) {
+  if (items.length <= limit) return items;
+  const sampled = [];
+  for (let index = 0; index < limit; index += 1)
+    sampled.push(
+      items[Math.round((index * (items.length - 1)) / (limit - 1))],
+    );
+  return sampled;
+}
+
+function limitTimelinePoints(items, limit) {
+  const grouped = new Map();
+  items.forEach((item) => {
+    const stream = grouped.get(item.stream_id) || [];
+    stream.push(item);
+    grouped.set(item.stream_id, stream);
+  });
+  return [...grouped.values()]
+    .flatMap((stream) => evenlySample(stream, limit))
+    .sort((left, right) => left.record_sequence - right.record_sequence);
+}
+
+function scheduleTimelineRefresh(delay = 90) {
+  clearTimeout(state.timelineRefreshTimer);
+  state.timelineRefreshTimer = setTimeout(() => {
+    state.timelineRefreshTimer = null;
+    refreshTimeline().catch(showError);
+  }, delay);
 }
 function buildFrameClockIndex() {
   const clocks = new Map();
@@ -517,16 +646,20 @@ function setTimelineZoom(value, anchor = state.cursor) {
       0,
       Math.min(1, (anchor - before.start) / Math.max(before.shown, Number.EPSILON)),
     );
-  state.zoom = Math.max(1, Math.min(128, Number(value) || 1));
+  state.zoom = Math.max(
+    1,
+    Math.min(maxTimelineZoom(), Number(value) || 1),
+  );
   const shown = before.span / state.zoom,
     latestStart = Math.max(before.min, before.max - shown);
   state.viewStart = Math.max(
     before.min,
     Math.min(latestStart, anchor - shown * ratio),
   );
-  $("timeline-zoom").value = String(state.zoom);
+  updateTimelineZoomControls();
   drawTimeline();
   drawCurves();
+  scheduleTimelineRefresh();
 }
 function panTimeline(fraction) {
   const a = axis(),
@@ -537,6 +670,27 @@ function panTimeline(fraction) {
   );
   drawTimeline();
   drawCurves();
+  scheduleTimelineRefresh();
+}
+function maxTimelineZoom() {
+  const count = state.clockDomain?.frame_count || state.frameClocks.length;
+  return count > MIN_VISIBLE_TIMELINE_FRAMES
+    ? (count - 1) / (MIN_VISIBLE_TIMELINE_FRAMES - 1)
+    : 1;
+}
+function updateTimelineZoomControls() {
+  const maximum = maxTimelineZoom(),
+    input = $("timeline-zoom");
+  if (state.zoom > maximum) state.zoom = maximum;
+  input.max = String(maximum);
+  input.value = String(state.zoom);
+  $("zoom-in").disabled = state.zoom >= maximum - Number.EPSILON;
+  $("zoom-out").disabled = state.zoom <= 1 + Number.EPSILON;
+  input.disabled = maximum <= 1;
+  input.title =
+    maximum <= 1
+      ? "The complete recording already contains at most 100 frames"
+      : "Zoom stops when approximately 100 simulation frames remain visible";
 }
 function ensureCursorVisible() {
   const a = axis();
@@ -685,6 +839,23 @@ function drawTimeline() {
   }
   canvas.dataset.axis = state.axisMode;
   canvas.dataset.playheadColor = "#ff4d4f";
+  canvas.dataset.lodLimit = String(TIMELINE_POINTS_PER_STREAM);
+  canvas.dataset.lodViewStart = String(a.start);
+  canvas.dataset.lodViewEnd = String(a.end);
+  canvas.dataset.visibleFrameEstimate = String(
+    Math.ceil((state.clockDomain?.frame_count || state.frameClocks.length) / state.zoom),
+  );
+  canvas.dataset.visiblePointCounts = JSON.stringify(
+    Object.fromEntries(
+      [...state.timelineByStream].map(([stream, items]) => [
+        stream,
+        items.filter((item) => {
+          const value = itemValue(item);
+          return value >= a.start && value <= a.end;
+        }).length,
+      ]),
+    ),
+  );
   drawTimelineOverlay(width, height, a);
 }
 function drawTimelineOverlay(
@@ -914,21 +1085,44 @@ function cameraFrameClock(camera, item) {
   }
   return best || clocks.find((clock) => clock.generation === item.generation) || clocks[0];
 }
+function nearestCameraClockForValue(camera, value) {
+  const clocks = state.cameraClocks.get(camera) || [];
+  if (!clocks.length) return null;
+  let low = 0,
+    high = clocks.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (itemValue(clocks[middle]) < value) low = middle + 1;
+    else high = middle;
+  }
+  const after = clocks[Math.min(low, clocks.length - 1)],
+    before = clocks[Math.max(0, low - 1)];
+  return Math.abs(itemValue(before) - value) <= Math.abs(itemValue(after) - value)
+    ? before
+    : after;
+}
 function semanticClock() {
   return cameraFrameClock(state.cameras[0], nearestItem()) || nearestItem();
 }
 function setCursor(value) {
   state.cursor = snap(value);
+  const previousViewStart = state.viewStart;
   ensureCursorVisible();
   $("cursor-readout").textContent = cursorText();
   $("state-clock").textContent = cursorText();
-  drawTimelineCursor();
+  if (state.viewStart !== previousViewStart) {
+    drawTimeline();
+    scheduleTimelineRefresh();
+  } else drawTimelineCursor();
   drawCurves();
   scheduleCurrentValues();
-  requestFrames();
-  ensureCameraClocksAround(nearestItem())
-    .then(requestFrames)
-    .catch(showError);
+  const immediate = requestFrames(),
+    expanded = ensureCameraClocksAround(nearestItem())
+      .then(requestFrames)
+      .catch((error) => {
+        showError(error);
+      });
+  return Promise.all([immediate, expanded]);
 }
 function changeAxisMode(mode) {
   if (mode === state.axisMode) return;
@@ -939,7 +1133,7 @@ function changeAxisMode(mode) {
   state.axisMode = mode;
   state.zoom = 1;
   state.viewStart = null;
-  $("timeline-zoom").value = "1";
+  updateTimelineZoomControls();
   state.cursor = cursorItem ? itemValue(cursorItem, mode) : axis().min;
   state.range =
     inItem && outItem
@@ -951,11 +1145,15 @@ function changeAxisMode(mode) {
   syncCursor();
   drawTimeline();
   drawCurves();
+  scheduleTimelineRefresh(0);
 }
 function cursorText() {
   return axisText(state.cursor);
 }
 function snap(value) {
+  const primary = [...state.visibleCameras][0],
+    clock = primary ? nearestCameraClockForValue(primary, value) : null;
+  if (clock) return itemValue(clock);
   let best = value,
     distance = Infinity;
   state.timeline.forEach((item) => {
@@ -1149,8 +1347,7 @@ function pointerUp(event) {
   updateSelectionReadouts();
   drawTimeline();
 }
-function frameWork() {
-  const item = nearestItem();
+function frameWorkForItem(item) {
   const cameras = [...state.visibleCameras]
     .slice(0, 9)
     .map((camera) => {
@@ -1167,6 +1364,14 @@ function frameWork() {
       .map(({ camera, generation, tick }) => `${camera}/${generation ?? "-"}/${tick ?? "-"}`)
       .join("|"),
   };
+}
+
+function frameWork() {
+  const primary = [...state.visibleCameras][0],
+    item = primary
+      ? nearestCameraClockForValue(primary, state.cursor)
+      : nearestItem();
+  return frameWorkForItem(item);
 }
 
 function requestFrames() {
@@ -1286,8 +1491,8 @@ function touchCache(cache, key) {
 }
 function trimBitmapCache() {
   const limit = Math.min(
-    64 * 1024 * 1024,
-    Math.max(FRAME_CACHE_BYTES, state.visibleCameras.size * 5 * 1024 * 1024),
+    128 * 1024 * 1024,
+    Math.max(FRAME_CACHE_BYTES, state.visibleCameras.size * 40 * 1024 * 1024),
   );
   while (state.cacheBytes > limit && state.cache.size > 1) {
     const [key, entry] = state.cache.entries().next().value;
@@ -1490,7 +1695,7 @@ function fitCameraCanvases() {
 }
 
 function renderCurvePicker() {
-  const picker = $("curve-picker"),
+  const options = $("curve-picker-options"),
     entity =
       state.selectedEntity ||
       state.workspace?.series?.find((item) => item.kind === "observation")
@@ -1508,18 +1713,35 @@ function renderCurvePicker() {
   );
   if (!state.selectedAxes.size && candidates[0])
     state.selectedAxes.add(candidates[0].field);
-  picker.replaceChildren();
-  candidates.forEach((item) =>
-    picker.add(
-      new Option(
-        item.label,
-        item.field,
-        state.selectedAxes.has(item.field),
-        state.selectedAxes.has(item.field),
-      ),
-    ),
-  );
-  state.selectedAxis = picker.selectedOptions[0]?.value || null;
+  options.replaceChildren();
+  candidates.forEach((item) => {
+    const option = document.createElement("label"),
+      check = document.createElement("input"),
+      text = document.createElement("span");
+    option.className = "multi-picker-option";
+    check.type = "checkbox";
+    check.checked = state.selectedAxes.has(item.field);
+    check.setAttribute("aria-label", `Show curve ${item.label}`);
+    check.onchange = () => {
+      check.checked
+        ? state.selectedAxes.add(item.field)
+        : state.selectedAxes.delete(item.field);
+      state.selectedAxis = [...state.selectedAxes][0] || null;
+      renderCurvePicker();
+      refreshCurves().catch(showError);
+    };
+    text.textContent = item.label;
+    text.title = `${item.label} · ${item.unit || "—"}`;
+    option.append(check, text);
+    options.append(option);
+  });
+  state.selectedAxis = [...state.selectedAxes][0] || null;
+  const count = state.selectedAxes.size;
+  $("curve-picker-label").textContent = count
+    ? `${count} curve${count === 1 ? "" : "s"}`
+    : candidates.length
+      ? "No curves"
+      : "No numeric curves";
 }
 function scalar(value) {
   if (Number.isFinite(value)) return Number(value);
@@ -1542,9 +1764,7 @@ async function refreshCurves() {
   state.curveAbort = new AbortController();
   const signal = state.curveAbort.signal,
     pixels = Math.max(16, Math.floor($("curve-canvas").clientWidth || 800)),
-    selectedFields = state.selectedAxes.size
-      ? [...state.selectedAxes]
-      : [...$("curve-picker").selectedOptions].map((option) => option.value),
+    selectedFields = [...state.selectedAxes],
     joints = selectedFields
       .map((field) =>
         state.workspace?.series?.find((item) => item.field === field),
@@ -1864,19 +2084,11 @@ function playbackBounds() {
 }
 function stopPlayback() {
   state.playing = false;
-  if (state.playTimer) cancelAnimationFrame(state.playTimer);
+  state.playbackToken += 1;
   state.playTimer = null;
   $("play").textContent = "▶";
-}
-function valueAtOrBefore(values, target) {
-  let low = 0,
-    high = values.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (values[middle] <= target) low = middle + 1;
-    else high = middle;
-  }
-  return values[Math.max(0, low - 1)];
+  $("play").setAttribute("aria-label", "Play");
+  $("camera-grid").dataset.playbackState = "idle";
 }
 function playbackUnitsPerSecond() {
   if (state.axisMode !== "frame_id") return 1;
@@ -1896,51 +2108,127 @@ function playbackUnitsPerSecond() {
       )
     : 1;
 }
+function playbackStartIndex(values, origin) {
+  let low = 0,
+    high = values.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (values[middle] < origin) low = middle + 1;
+    else high = middle;
+  }
+  return Math.min(low, values.length - 1);
+}
+
+function waitForPlaybackDeadline(deadline, token) {
+  return new Promise((resolve) => {
+    const poll = (now) => {
+      if (!state.playing || token !== state.playbackToken) {
+        resolve(false);
+        return;
+      }
+      if (now >= deadline) {
+        resolve(true);
+        return;
+      }
+      state.playTimer = requestAnimationFrame(poll);
+    };
+    state.playTimer = requestAnimationFrame(poll);
+  });
+}
+
+async function prebufferPlayback(values, startIndex) {
+  const cameraCount = Math.max(1, state.visibleCameras.size),
+    count =
+      cameraCount > 4
+        ? 2
+        : cameraCount > 2
+          ? 4
+          : PLAYBACK_PREBUFFER_FRAMES,
+    clocks = new Map();
+  values.slice(startIndex, startIndex + count).forEach((value) => {
+    const primary = [...state.visibleCameras][0],
+      item = primary
+        ? nearestCameraClockForValue(primary, value)
+        : nearestItemFor(value);
+    frameWorkForItem(item).cameras.forEach((clock) =>
+      clocks.set(frameKey(clock), clock),
+    );
+  });
+  await Promise.all(
+    [...clocks.values()]
+      .reverse()
+      .map((clock) => loadFrameBitmap(clock, true)),
+  );
+}
+
+async function runPlayback() {
+  const bounds = playbackBounds(),
+    rate = Number($("play-rate").value) || 1,
+    unitsPerSecond = playbackUnitsPerSecond(),
+    values = playbackValues().filter(
+      (value) => value >= bounds.in && value <= bounds.out,
+    );
+  if (!values.length) return;
+  const lastPlayable = values.at(-1),
+    lastStep =
+      values.length > 1 ? lastPlayable - values[values.length - 2] : 0,
+    restartThreshold = Math.max(lastStep * 0.5, Number.EPSILON),
+    cursorAtEnd = state.cursor >= lastPlayable - restartThreshold,
+    origin = cursorAtEnd
+      ? bounds.in
+      : Math.max(bounds.in, Math.min(bounds.out, state.cursor)),
+    token = ++state.playbackToken;
+  let index = playbackStartIndex(values, origin);
+  state.playing = true;
+  $("play").textContent = "…";
+  $("play").setAttribute("aria-label", "Buffering; press to stop");
+  $("camera-grid").dataset.playbackState = "buffering";
+  await prebufferPlayback(values, index);
+  if (!state.playing || token !== state.playbackToken) return;
+  await setCursor(values[index]);
+  if (!state.playing || token !== state.playbackToken) return;
+  $("play").textContent = "❚❚";
+  $("play").setAttribute("aria-label", "Pause");
+  $("camera-grid").dataset.playbackState = "playing";
+  const averageStep =
+    values.length > 1
+      ? (values.at(-1) - values[0]) / (values.length - 1)
+      : unitsPerSecond;
+  let deadline = performance.now();
+  while (state.playing && token === state.playbackToken) {
+    let nextIndex = index + 1;
+    if (nextIndex >= values.length) {
+      if (!bounds.loop) {
+        stopPlayback();
+        return;
+      }
+      nextIndex = 0;
+    }
+    const difference =
+        nextIndex > index ? values[nextIndex] - values[index] : averageStep,
+      interval = Math.max(
+        1,
+        (difference / unitsPerSecond / rate) * 1000,
+      );
+    deadline += interval;
+    if (!(await waitForPlaybackDeadline(deadline, token))) return;
+    await setCursor(values[nextIndex]);
+    if (!state.playing || token !== state.playbackToken) return;
+    index = nextIndex;
+    const now = performance.now();
+    if (now > deadline + interval) deadline = now;
+  }
+}
+
 function togglePlayback() {
   if (state.playing) {
     stopPlayback();
     return;
   }
-  const bounds = playbackBounds(),
-    rate = Number($("play-rate").value) || 1,
-    unitsPerSecond = playbackUnitsPerSecond(),
-    initialValues = playbackValues();
-  if (!initialValues.length) return;
-  state.playing = true;
-  state.playbackStart = performance.now();
-  const span = Math.max(bounds.out - bounds.in, Number.EPSILON),
-    restartThreshold = Math.max(span * 0.0001, Number.EPSILON),
-    cursorAtEnd = state.cursor >= bounds.out - restartThreshold;
-  state.playbackOrigin = cursorAtEnd
-    ? bounds.in
-    : Math.max(bounds.in, Math.min(bounds.out, state.cursor));
-  if (cursorAtEnd) setCursor(bounds.in);
-  state.playbackPaint = 0;
-  $("play").textContent = "❚❚";
-  const advance = (now) => {
-    if (!state.playing) return;
-    let target =
-      state.playbackOrigin +
-      ((now - state.playbackStart) / 1000) * rate * unitsPerSecond;
-    if (target > bounds.out) {
-      if (!bounds.loop) {
-        setCursor(bounds.out);
-        stopPlayback();
-        return;
-      }
-      target =
-        bounds.in + ((target - bounds.in) % (bounds.out - bounds.in || 1));
-      state.playbackOrigin = target;
-      state.playbackStart = now;
-    }
-    if (now - state.playbackPaint >= 32) {
-      const values = playbackValues();
-      setCursor(valueAtOrBefore(values, target));
-      state.playbackPaint = now;
-    }
-    state.playTimer = requestAnimationFrame(advance);
-  };
-  state.playTimer = requestAnimationFrame(advance);
+  runPlayback().catch((error) => {
+    stopPlayback();
+    showError(error);
+  });
 }
 function triggerDownload(blob, filename) {
   const link = document.createElement("a");
@@ -2104,8 +2392,6 @@ function activateTab(tab) {
     fitCameraCanvases();
     drawCurves();
   });
-  if (tab.id === "view-tab-curves" && !state.curveData.length)
-    refreshCurves().catch(showError);
 }
 
 function installTabs() {
@@ -2127,6 +2413,27 @@ function installTabs() {
         next.focus();
       });
     });
+  });
+}
+function setViewMode(mode) {
+  if (!["cameras", "curves", "both"].includes(mode)) return;
+  state.viewMode = mode;
+  $("viewport-stack").dataset.viewMode = mode;
+  $("camera-panel").hidden = mode === "curves";
+  $("curve-panel").hidden = mode === "cameras";
+  $("camera-curve-splitter").hidden = mode !== "both";
+  ["cameras", "curves", "both"].forEach((candidate) => {
+    const button = $(`view-mode-${candidate}`),
+      selected = candidate === mode;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  });
+  if (mode !== "cameras" && !state.curveData.length)
+    refreshCurves().catch(showError);
+  requestAnimationFrame(() => {
+    refreshLayoutBounds();
+    fitCameraCanvases();
+    drawCurves();
   });
 }
 function frameStep(delta) {
@@ -2271,6 +2578,15 @@ function installSplitters() {
       keyDelta: (key, step) => (key === "ArrowLeft" ? step : key === "ArrowRight" ? -step : 0),
     }),
     installSplitter({
+      id: "camera-curve-splitter",
+      variable: "--camera-pane-height",
+      fallback: 320,
+      bounds: () => [120, Math.max(120, $("viewport-stack").clientHeight - 159)],
+      fromPointer: (event) =>
+        event.clientY - $("viewport-stack").getBoundingClientRect().top - 33,
+      keyDelta: (key, step) => (key === "ArrowDown" ? step : key === "ArrowUp" ? -step : 0),
+    }),
+    installSplitter({
       id: "scene-state-splitter",
       variable: "--scene-tree-height",
       fallback: 240,
@@ -2328,8 +2644,32 @@ function installTimelineZoomGestures() {
   );
 }
 
+function installMultiPickers() {
+  const pickers = [...document.querySelectorAll(".multi-picker")];
+  pickers.forEach((picker) =>
+    picker.querySelector("summary")?.addEventListener("click", () => {
+      if (!picker.open)
+        pickers.forEach((other) => {
+          if (other !== picker) other.open = false;
+        });
+    }),
+  );
+  document.addEventListener("pointerdown", (event) => {
+    pickers.forEach((picker) => {
+      if (picker.open && !picker.contains(event.target)) picker.open = false;
+    });
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    pickers.forEach((picker) => {
+      picker.open = false;
+    });
+  });
+}
+
 const refreshLayoutBounds = installSplitters();
 installTabs();
+installMultiPickers();
 installTimelineScrollSync();
 installTimelineZoomGestures();
 $("stream-filter").oninput = renderStreams;
@@ -2346,17 +2686,14 @@ $("select-none").onclick = () => {
   renderCurvePicker();
   refreshTimeline().then(refreshCurves).catch(showError);
 };
-$("camera-picker").onchange = (event) => {
-  state.visibleCameras = new Set(
-    [...event.target.selectedOptions].map((option) => option.value),
-  );
-  requestFrames();
-};
 $("camera-all").onclick = () => {
   state.visibleCameras = new Set(state.cameras.map((camera) => camera.camera));
   renderCameraPicker();
   requestFrames();
 };
+$("view-mode-cameras").onclick = () => setViewMode("cameras");
+$("view-mode-curves").onclick = () => setViewMode("curves");
+$("view-mode-both").onclick = () => setViewMode("both");
 $("camera-single").onclick = () => {
   state.visibleCameras = new Set(
     state.cameras[0] ? [state.cameras[0].camera] : [],
@@ -2432,13 +2769,6 @@ document.addEventListener("keydown", (event) => {
   else return;
   event.preventDefault();
 });
-$("curve-picker").onchange = (event) => {
-  state.selectedAxes = new Set(
-    [...event.target.selectedOptions].map((option) => option.value),
-  );
-  state.selectedAxis = event.target.value;
-  refreshCurves().catch(showError);
-};
 $("curve-canvas").addEventListener("pointermove", curvePointerMove);
 $("curve-canvas").addEventListener("pointerleave", clearCurveHover);
 $("curve-fit").onclick = () => {

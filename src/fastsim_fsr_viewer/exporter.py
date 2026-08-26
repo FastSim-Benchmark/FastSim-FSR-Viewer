@@ -18,7 +18,7 @@ from io import StringIO
 from pathlib import Path
 from typing import Any
 
-from fastsim_plugin_replay import NumericFrame, RGBFrame
+from fastsim_recording_format import NumericFrame, RGBFrame
 
 from .document import FSRDocument
 from .errors import ViewerExportError, ViewerLimitError

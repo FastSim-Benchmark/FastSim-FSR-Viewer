@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import concurrent.futures
 import heapq
 import math
 import os
@@ -16,16 +17,19 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, BinaryIO, Concatenate, ParamSpec, Protocol, TypeVar, cast
 
-from fastsim_plugin_replay import (
+from fastsim_recording_format import (
+    DecodedRecord,
+    FSRError,
+    FSRReader,
+    FSRTypedReader,
     NumericFrame,
-    OfflineRecord,
-    ReplayError,
-    ReplayReader,
+    RecordRef,
     RGBFrame,
+    StreamDefinition,
     classify_stream,
 )
-from fastsim_recording_format import FSRError, FSRReader, RecordRef, StreamDefinition
 
+from .cache import PreparedFrameCache
 from .errors import ViewerInputError, ViewerLimitError, ViewerStateError
 from .model import RangeQuery, ViewerLimits
 from .png import encode_rgb24_png
@@ -41,11 +45,18 @@ class _OperationOwner(Protocol):
     def _operation(self) -> AbstractContextManager[None]: ...
 
 
+def _typed_payload_error(error: FSRError) -> ViewerInputError:
+    return ViewerInputError(f"FSR typed payload could not be decoded safely: {error}")
+
+
 def _leased(method: Callable[Concatenate[_Owner, _P], _R]) -> Callable[Concatenate[_Owner, _P], _R]:
     @wraps(method)
     def wrapped(self: _Owner, /, *args: _P.args, **kwargs: _P.kwargs) -> _R:
-        with self._operation():
-            return method(self, *args, **kwargs)
+        try:
+            with self._operation():
+                return method(self, *args, **kwargs)
+        except FSRError as error:
+            raise _typed_payload_error(error) from error
 
     return wrapped
 
@@ -55,26 +66,27 @@ def _leased_iterator(
 ) -> Callable[Concatenate[_Owner, _P], Iterator[_R]]:
     @wraps(method)
     def wrapped(self: _Owner, /, *args: _P.args, **kwargs: _P.kwargs) -> Iterator[_R]:
-        with self._operation():
-            yield from method(self, *args, **kwargs)
+        try:
+            with self._operation():
+                yield from method(self, *args, **kwargs)
+        except FSRError as error:
+            raise _typed_payload_error(error) from error
 
     return wrapped
 
 
 class FSRDocument:
-    """Own two pinned regular-file handles and one validated public FSR index.
+    """Own one pinned input and one completely validated public FSR index.
 
     The format reader is created eagerly because no data is exposed before complete
-    container validation. The official Replay reader is created on the second pinned
-    handle only when a typed value is requested. This keeps `inspect` payload-free and
-    prevents a path replacement between index validation and typed decoding.
+    container validation. The typed format facade borrows that exact reader, so payload decoding
+    cannot trigger a second whole-file validation or observe a replaced pathname.
     """
 
     def __init__(
         self,
         path: Path,
         index_port: BinaryIO,
-        typed_port: BinaryIO,
         reader: FSRReader,
         *,
         limits: ViewerLimits,
@@ -82,15 +94,16 @@ class FSRDocument:
     ) -> None:
         self._path = path
         self._index_port = index_port
-        self._typed_port = typed_port
         self._reader = reader
         self._limits = limits
         self._input_identity = input_identity
         self._streams = reader.streams
-        self._replay: ReplayReader | None = None
+        self._typed_reader: FSRTypedReader | None = None
+        self._frame_cache: PreparedFrameCache | None = None
         self._clock_domain_cache: dict[str, Any] | None = None
-        self._index_lock = threading.RLock()
-        self._typed_lock = threading.RLock()
+        self._io_lock = threading.RLock()
+        self._index_lock = self._io_lock
+        self._typed_lock = self._io_lock
         self._state = threading.Condition()
         self._local = threading.local()
         self._active_operations = 0
@@ -102,37 +115,25 @@ class FSRDocument:
         effective = limits or ViewerLimits()
         candidate = Path(path)
         index_port: BinaryIO | None = None
-        typed_port: BinaryIO | None = None
         try:
             index_port, index_stat = _open_regular(candidate, max_bytes=effective.max_file_bytes)
-            typed_port, typed_stat = _open_regular(candidate, max_bytes=effective.max_file_bytes)
-            identity = (index_stat.st_dev, index_stat.st_ino, index_stat.st_size)
-            if identity != (typed_stat.st_dev, typed_stat.st_ino, typed_stat.st_size):
-                raise ViewerInputError("FSR input changed while it was being opened")
             reader = FSRReader(index_port, limits=effective.fsr_limits())
             return cls(
                 candidate,
                 index_port,
-                typed_port,
                 reader,
                 limits=effective,
                 input_identity=(index_stat.st_dev, index_stat.st_ino),
             )
         except ViewerInputError:
-            if typed_port is not None:
-                typed_port.close()
             if index_port is not None:
                 index_port.close()
             raise
         except FSRError as error:
-            if typed_port is not None:
-                typed_port.close()
             if index_port is not None:
                 index_port.close()
             raise ViewerInputError("FSR failed complete format and integrity validation") from error
         except BaseException:
-            if typed_port is not None:
-                typed_port.close()
             if index_port is not None:
                 index_port.close()
             raise
@@ -150,6 +151,20 @@ class FSRDocument:
         """Stable device/inode identity used only to protect export destinations."""
 
         return self._input_identity
+
+    @property
+    def file_sha256(self) -> str:
+        """Digest of the exact bytes covered by the completed FSR validation."""
+
+        with self._index_lock:
+            return self._reader.file_sha256
+
+    @property
+    def source_size_bytes(self) -> int:
+        """Size of the pinned validated FSR input."""
+
+        with self._index_lock:
+            return self._reader.file_size
 
     @property
     def closed(self) -> bool:
@@ -355,7 +370,7 @@ class FSRDocument:
         values: list[dict[str, Any]] = []
         for stream_id in matching[:limit]:
             with self._typed_lock:
-                record = self._ensure_replay_locked().seek(
+                record = self._ensure_typed_reader_locked().seek(
                     stream_id,
                     generation=generation,
                     tick=tick,
@@ -387,9 +402,9 @@ class FSRDocument:
         results: list[dict[str, Any]] = []
         observation_streams = [stream_id for stream_id in self._streams if stream_id.startswith("observations.")]
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
+            typed_reader = self._ensure_typed_reader_locked()
             for stream_id in observation_streams:
-                for record in replay.iter_records(stream_id, start_generation=generation, start_tick=tick):
+                for record in typed_reader.iter_records(stream_id, start_generation=generation, start_tick=tick):
                     if record.ref.generation != generation or record.ref.tick > tick:
                         break
                     if record.ref.tick != tick:
@@ -616,7 +631,7 @@ class FSRDocument:
         *,
         query: RangeQuery | None = None,
         limit: int | None = None,
-    ) -> list[OfflineRecord]:
+    ) -> list[DecodedRecord]:
         self._require_open()
         if stream_id not in self._streams:
             raise KeyError(stream_id)
@@ -633,7 +648,7 @@ class FSRDocument:
         *,
         query: RangeQuery | None = None,
         limit: int | None = None,
-    ) -> Iterator[OfflineRecord]:
+    ) -> Iterator[DecodedRecord]:
         """Yield decoded records one at a time while serializing access to one port."""
 
         self._require_open()
@@ -645,8 +660,8 @@ class FSRDocument:
             raise ViewerLimitError(f"record limit must be in [1,{self._limits.max_export_records}]")
         emitted = 0
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
-            for record in replay.iter_records(
+            typed_reader = self._ensure_typed_reader_locked()
+            for record in typed_reader.iter_records(
                 stream_id,
                 start_generation=effective_query.generation,
                 start_tick=effective_query.start_tick,
@@ -800,16 +815,23 @@ class FSRDocument:
     ) -> tuple[bytes, dict[str, Any]]:
         stream_id = self._camera_stream(camera, "rgb").stream_id
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
-            record = replay.seek(
-                stream_id,
-                generation=generation,
-                tick=tick,
-                sim_time_s=sim_time_s,
-                mode=cast(Any, mode),
+            ref = self._reader.seek(
+                stream_id, generation=generation, tick=tick, sim_time_s=sim_time_s, mode=cast(Any, mode)
             )
-        if record is None:
+        if ref is None:
             raise KeyError((camera, generation, tick, sim_time_s))
+        codec_settings = {"compression_level": compression_level}
+        cache = self._frame_cache if compression_level == 1 else None
+        if cache is not None:
+            prepared = cache.get(
+                self.file_sha256,
+                camera,
+                ref.record_sequence,
+                codec_settings=codec_settings,
+            )
+            if prepared is not None:
+                return prepared.png_bytes, dict(prepared.metadata)
+        record = self._decode_ref(ref)
         if not isinstance(record.decoded, RGBFrame):
             raise ViewerInputError(f"camera stream {stream_id!r} did not decode to RGB24")
         frame = record.decoded
@@ -820,7 +842,134 @@ class FSRDocument:
             max_pixels=self._limits.max_image_pixels,
             compression_level=compression_level,
         )
-        return png, self._offline_json(record, include_binary=False)
+        metadata = {
+            "kind": record.kind,
+            "stream_id": record.stream.stream_id,
+            **_clock_json(record.ref),
+            "source_sequence": record.ref.source_sequence,
+        }
+        if cache is not None:
+            cache.put(
+                self.file_sha256,
+                camera,
+                ref.record_sequence,
+                png,
+                metadata,
+                codec_settings=codec_settings,
+            )
+        return png, metadata
+
+    @_leased
+    def prepare_frame_cache(
+        self,
+        cache: PreparedFrameCache,
+        *,
+        rebuild: bool = False,
+        workers: int = 4,
+        max_namespace_bytes: int | None = None,
+        progress: Callable[[int, int, str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Prepare every RGB camera frame before interactive playback.
+
+        The validated FSR remains the source of truth. Reads from the shared file
+        handle are serialized, while PNG encoding and cache writes may overlap.
+        """
+
+        self._require_open()
+        if type(workers) is not int or not 1 <= workers <= 32:
+            raise ValueError("workers must be an exact integer in [1,32]")
+        digest = self.file_sha256
+        camera_records: list[tuple[str, tuple[RecordRef, ...]]] = []
+        with self._index_lock:
+            for stream in self._streams.values():
+                camera = stream.attributes.get("camera")
+                if type(camera) is str and _camera_role(stream) == "rgb":
+                    camera_records.append((camera, self._reader.records(stream.stream_id)))
+        expected = sum(len(records) for _, records in camera_records)
+        if rebuild:
+            cache.invalidate_namespace(digest)
+        if max_namespace_bytes is not None:
+            cache.bind_namespace_budget(digest, max_namespace_bytes, expected)
+        if cache.is_complete(digest, expected, self.source_size_bytes):
+            self._frame_cache = cache
+            if progress is not None:
+                progress(expected, expected, "reused")
+            return {
+                "schema": "fastsim-fsr-viewer-cache-preparation/1",
+                "file_sha256": digest,
+                "expected_entries": expected,
+                "generated_entries": 0,
+                "reused": True,
+                "cache_root": str(cache.root),
+            }
+
+        inventory = [(camera, ref) for camera, records in camera_records for ref in records]
+        inventory.sort(key=lambda item: item[1].record_sequence)
+        codec_settings = {"compression_level": 1}
+
+        def prepare(item: tuple[str, RecordRef]) -> bool:
+            camera, ref = item
+            if cache.get(digest, camera, ref.record_sequence, codec_settings=codec_settings) is not None:
+                return False
+            record = self._decode_ref(ref)
+            if not isinstance(record.decoded, RGBFrame):
+                raise ViewerInputError(f"camera stream {ref.stream_id!r} did not decode to RGB24")
+            frame = record.decoded
+            png = encode_rgb24_png(
+                frame.width,
+                frame.height,
+                frame.pixels_rgb24,
+                max_pixels=self._limits.max_image_pixels,
+                compression_level=1,
+            )
+            metadata = {
+                "kind": record.kind,
+                "stream_id": record.stream.stream_id,
+                **_clock_json(ref),
+                "source_sequence": ref.source_sequence,
+            }
+            cache.put(digest, camera, ref.record_sequence, png, metadata, codec_settings=codec_settings)
+            return True
+
+        completed = 0
+        generated = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fsr-cache") as executor:
+            pending: dict[concurrent.futures.Future[bool], tuple[str, RecordRef]] = {}
+            iterator = iter(inventory)
+            for item in iterator:
+                pending[executor.submit(prepare, item)] = item
+                if len(pending) >= workers:
+                    break
+            while pending:
+                done, _ = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+                for future in done:
+                    pending.pop(future)
+                    generated += int(future.result())
+                    completed += 1
+                    if progress is not None:
+                        progress(completed, expected, "preparing")
+                    try:
+                        item = next(iterator)
+                    except StopIteration:
+                        continue
+                    pending[executor.submit(prepare, item)] = item
+        cache.mark_complete(
+            digest,
+            expected,
+            self.source_size_bytes,
+            metadata={"camera_count": len({camera for camera, _ in inventory})},
+        )
+        self._frame_cache = cache
+        if progress is not None:
+            progress(expected, expected, "complete")
+        return {
+            "schema": "fastsim-fsr-viewer-cache-preparation/1",
+            "file_sha256": digest,
+            "expected_entries": expected,
+            "generated_entries": generated,
+            "reused": False,
+            "cache_root": str(cache.root),
+        }
 
     @_leased
     def camera_calibration(
@@ -838,8 +987,8 @@ class FSRDocument:
 
         rgb_stream = self._camera_stream(camera, "rgb")
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
-            rgb = replay.seek(rgb_stream.stream_id, generation=generation, tick=tick, mode="exact")
+            typed_reader = self._ensure_typed_reader_locked()
+            rgb = typed_reader.seek(rgb_stream.stream_id, generation=generation, tick=tick, mode="exact")
         if rgb is None:
             raise KeyError((camera, generation, tick))
         rgb_attributes = _record_attributes(rgb)
@@ -901,19 +1050,7 @@ class FSRDocument:
             self._closed = True
         first_error: BaseException | None = None
         try:
-            with self._typed_lock:
-                try:
-                    if self._replay is not None:
-                        self._replay.close()
-                except BaseException as error:
-                    first_error = error
-                finally:
-                    try:
-                        self._typed_port.close()
-                    except BaseException as error:
-                        if first_error is None:
-                            first_error = error
-            with self._index_lock:
+            with self._io_lock:
                 try:
                     self._index_port.close()
                 except BaseException as error:
@@ -933,29 +1070,15 @@ class FSRDocument:
         del exc_type, exc, traceback
         self.close()
 
-    def _ensure_replay_locked(self) -> ReplayReader:
+    def _ensure_typed_reader_locked(self) -> FSRTypedReader:
         self._require_open()
-        if self._replay is None:
-            self._typed_port.seek(0)
-            try:
-                self._replay = ReplayReader(self._typed_port, limits=self._limits.fsr_limits(), owns_port=False)
-            except ReplayError as error:
-                raise ViewerInputError("FSR failed typed Replay validation") from error
-        return self._replay
+        if self._typed_reader is None:
+            self._typed_reader = FSRTypedReader.from_validated_reader(self._reader)
+        return self._typed_reader
 
-    def _decode_ref(self, ref: RecordRef) -> OfflineRecord:
+    def _decode_ref(self, ref: RecordRef) -> DecodedRecord:
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
-            for record in replay.iter_records(
-                ref.stream_id,
-                start_generation=ref.generation,
-                start_tick=ref.tick,
-            ):
-                if record.ref.record_sequence == ref.record_sequence:
-                    return record
-                if record.ref.record_sequence > ref.record_sequence:
-                    break
-        raise ViewerInputError("validated Replay index differs from the format index")
+            return self._ensure_typed_reader_locked().read(ref)
 
     def _find_calibration_declaration(
         self,
@@ -991,11 +1114,11 @@ class FSRDocument:
         tick: int,
         digest: str,
         shape: tuple[int, ...],
-    ) -> OfflineRecord:
+    ) -> DecodedRecord:
         stream = self._camera_stream(camera, role)
         with self._typed_lock:
-            replay = self._ensure_replay_locked()
-            record = replay.seek(stream.stream_id, generation=generation, tick=tick, mode="exact")
+            typed_reader = self._ensure_typed_reader_locked()
+            record = typed_reader.seek(stream.stream_id, generation=generation, tick=tick, mode="exact")
         if record is None or not isinstance(record.decoded, NumericFrame) or record.decoded.shape != shape:
             raise ViewerInputError(f"camera {role} is missing at the RGB committed tick or has the wrong shape")
         if _required_text(_record_attributes(record), "calibration_digest") != digest:
@@ -1102,7 +1225,7 @@ class FSRDocument:
             "byte_count": gap.byte_count,
         }
 
-    def _offline_json(self, record: OfflineRecord, *, include_binary: bool) -> dict[str, Any]:
+    def _offline_json(self, record: DecodedRecord, *, include_binary: bool) -> dict[str, Any]:
         return {
             "kind": record.kind,
             "stream_id": record.stream.stream_id,
@@ -1199,7 +1322,7 @@ def _camera_role(stream: StreamDefinition) -> str | None:
     return None
 
 
-def _record_attributes(record: OfflineRecord) -> Mapping[str, Any]:
+def _record_attributes(record: DecodedRecord) -> Mapping[str, Any]:
     return _mapping(record.metadata.get("attributes"), "record attributes")
 
 

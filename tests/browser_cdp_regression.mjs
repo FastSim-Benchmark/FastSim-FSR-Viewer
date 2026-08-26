@@ -1,9 +1,9 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 
-const [url, chrome, port] = process.argv.slice(2);
+const [url, chrome, port, screenshot] = process.argv.slice(2);
 if (!url || !chrome || !port) throw new Error("usage: browser_cdp_regression.mjs URL CHROME PORT");
 const profile = await mkdtemp(join(tmpdir(), "fastsim-fsr-viewer-cdp-"));
 const browser = spawn(chrome, [
@@ -28,6 +28,7 @@ try {
   const callbacks = new Map();
   const frames = new Set();
   let aborts = 0, maxInflight = 0, frameRequestsStarted = 0;
+  const timelineOverviewRequests = [];
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const requestId = ++id;
     callbacks.set(requestId, { resolve, reject });
@@ -40,10 +41,14 @@ try {
       callbacks.delete(message.id);
       if (message.error) callback.reject(message.error);
       else callback.resolve(message.result);
-    } else if (message.method === "Network.requestWillBeSent" && message.params.request.url.includes("/api/v1/frame")) {
-      frameRequestsStarted += 1;
-      frames.add(message.params.requestId);
-      maxInflight = Math.max(maxInflight, frames.size);
+    } else if (message.method === "Network.requestWillBeSent") {
+      if (message.params.request.url.includes("/api/v1/frame")) {
+        frameRequestsStarted += 1;
+        frames.add(message.params.requestId);
+        maxInflight = Math.max(maxInflight, frames.size);
+      } else if (message.params.request.url.includes("/api/v1/timeline-overview")) {
+        timelineOverviewRequests.push(message.params.request.url);
+      }
     } else if (message.method === "Network.loadingFinished") {
       frames.delete(message.params.requestId);
     } else if (message.method === "Network.loadingFailed") {
@@ -67,6 +72,7 @@ try {
       generation: Number(canvas?.dataset.actualGeneration),
       tick: Number(canvas?.dataset.actualTick),
       recordSequence: Number(canvas?.dataset.actualRecordSequence),
+      presentedAtMs: performance.now(),
     });
     window.__fsrInitialCanvas = canvas;
     window.__fsrPresentations = [frame()];
@@ -109,7 +115,12 @@ try {
     aba.frame.tick === initial.frame.tick &&
     aba.frame.recordSequence === initial.frame.recordSequence;
 
-  await evaluate(`window.__fsrPresentations = [(${JSON.stringify(initial.frame)})]; document.querySelector('#play').click()`);
+  const playbackClickAtMs = await evaluate(`(() => {
+    window.__fsrPresentations = [(${JSON.stringify(initial.frame)})];
+    const clickedAt = performance.now();
+    document.querySelector('#play').click();
+    return clickedAt;
+  })()`);
   const playbackSamples = [];
   for (let sample = 0; sample < 8; sample += 1) {
     await sleep(250);
@@ -138,12 +149,33 @@ try {
         (frame.generation === previous.generation && frame.tick >= previous.tick));
   });
   const playbackAdvanced = playbackFrames.some((frame) => frame.recordSequence > playbackFrames[0].recordSequence);
+  const playbackTickSteps = playbackFrames.slice(1).map((frame, index) =>
+    frame.generation === playbackFrames[index].generation
+      ? frame.tick - playbackFrames[index].tick
+      : 0,
+  );
+  const playbackPresentationIntervalsMs = playbackFrames.slice(1).map(
+    (frame, index) => frame.presentedAtMs - playbackFrames[index].presentedAtMs,
+  );
+  const playbackMaxTickStep = Math.max(0, ...playbackTickSteps);
+  const playbackMaxPresentationIntervalMs = Math.max(0, ...playbackPresentationIntervalsMs);
+  const playbackSteadyMaxPresentationIntervalMs = Math.max(
+    0,
+    ...playbackPresentationIntervalsMs.slice(1),
+  );
+  const playbackStartLatencyMs = playbackFrames[1]
+    ? playbackFrames[1].presentedAtMs - playbackClickAtMs
+    : Number.POSITIVE_INFINITY;
 
   await evaluate(`document.querySelector('#select-range').click(); document.querySelector('#jump-out').click()`);
   await sleep(500);
   const playbackEndFrame = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
   await evaluate(`document.querySelector('#play').click()`);
-  await sleep(900);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const restarted = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence) < ${playbackEndFrame}`);
+    if (restarted) break;
+    await sleep(100);
+  }
   const playbackRestartFrame = await evaluate(`Number(document.querySelector('#camera-grid canvas').dataset.actualRecordSequence)`);
   await evaluate(`document.querySelector('#play').click()`);
   const playbackRestartedAtEnd = playbackRestartFrame < playbackEndFrame;
@@ -229,7 +261,85 @@ try {
     };
   })()`);
 
-  await evaluate(`document.querySelector('#view-tab-curves').click()`);
+  const lodRequestCount = timelineOverviewRequests.length;
+  await evaluate(`(() => {
+    const zoom = document.querySelector('#timeline-zoom');
+    zoom.value = zoom.max;
+    zoom.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    if (timelineOverviewRequests.length > lodRequestCount) break;
+    await sleep(100);
+  }
+  await sleep(300);
+  const timelineLod = await evaluate(`(() => {
+    const canvas = document.querySelector('#timeline'), zoom = document.querySelector('#timeline-zoom');
+    const counts = JSON.parse(canvas.dataset.visiblePointCounts || '{}');
+    return {
+      limit: Number(canvas.dataset.lodLimit),
+      maximumCount: Math.max(0, ...Object.values(counts)),
+      visibleFrameEstimate: Number(canvas.dataset.visibleFrameEstimate),
+      zoom: Number(zoom.value),
+      maxZoom: Number(zoom.max),
+      request: null,
+    };
+  })()`);
+  timelineLod.request = timelineOverviewRequests.at(-1) || '';
+
+  const groupToggle = await evaluate(`(() => {
+    const find = (label) => [...document.querySelectorAll('#track-groups button')].find((item) => item.textContent.replace('✓', '').trim() === label);
+    let button = [...document.querySelectorAll('#track-groups button')].find((item) => item.textContent !== 'Reset');
+    const label = button.textContent.replace('✓', '').trim();
+    const selectedBackground = getComputedStyle(button).backgroundColor;
+    const initiallySelected = button.getAttribute('aria-pressed') === 'true' && button.classList.contains('active');
+    button.click();
+    button = find(label);
+    const deselectedBackground = getComputedStyle(button).backgroundColor;
+    const visiblyDeselected = button.getAttribute('aria-pressed') === 'false' && !button.classList.contains('active');
+    button.click();
+    button = find(label);
+    return {
+      initiallySelected,
+      visiblyDeselected,
+      restored: button.getAttribute('aria-pressed') === 'true' && button.classList.contains('active'),
+      styleChanged: selectedBackground !== deselectedBackground,
+    };
+  })()`);
+
+  const viewModes = await evaluate(`(() => {
+    const visible = (id) => {
+      const element = document.querySelector('#' + id);
+      return !element.hidden && element.getBoundingClientRect().height > 0;
+    };
+    document.querySelector('#view-mode-curves').click();
+    const curvesOnly = !visible('camera-panel') && visible('curve-panel');
+    document.querySelector('#view-mode-both').click();
+    const modeKeptCanvas = document.querySelector('#camera-grid canvas') === window.__fsrInitialCanvas;
+    const cameraPicker = document.querySelector('#camera-picker');
+    cameraPicker.open = true;
+    cameraPicker.querySelector('input').click();
+    const cameraCleared = document.querySelector('#camera-picker-label').textContent === 'No cameras';
+    cameraPicker.querySelector('input').click();
+    const cameraRestored = document.querySelector('#camera-picker-label').textContent.includes('camera');
+    const curvePicker = document.querySelector('#curve-picker');
+    curvePicker.open = true;
+    curvePicker.querySelector('input').click();
+    const curveCleared = document.querySelector('#curve-picker-label').textContent === 'No curves';
+    curvePicker.querySelector('input').click();
+    const curveRestored = document.querySelector('#curve-picker-label').textContent.includes('curve');
+    document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    return {
+      curvesOnly,
+      both: visible('camera-panel') && visible('curve-panel') && !document.querySelector('#camera-curve-splitter').hidden,
+      modeKeptCanvas,
+      selected: document.querySelector('#view-mode-both').getAttribute('aria-pressed') === 'true',
+      cameraPicker: cameraPicker.tagName === 'DETAILS',
+      curvePicker: curvePicker.tagName === 'DETAILS',
+      cameraSelection: cameraCleared && cameraRestored,
+      curveSelection: curveCleared && curveRestored,
+      outsideClose: !cameraPicker.open && !curvePicker.open,
+    };
+  })()`);
   for (let attempt = 0; attempt < 80; attempt += 1) {
     if (await evaluate(`document.querySelectorAll('#curve-legend span').length === 3`)) break;
     await sleep(250);
@@ -259,6 +369,10 @@ try {
       canvasSame: camera === window.__fsrInitialCanvas,
     };
   })()`);
+  if (screenshot) {
+    const capture = await call("Page.captureScreenshot", { format: "png", captureBeyondViewport: false });
+    await writeFile(screenshot, Buffer.from(capture.data, "base64"));
+  }
   const frameRequestsBeforeHover = frameRequestsStarted;
   await evaluate(`(() => {
     const canvas = document.querySelector('#curve-canvas'), rect = canvas.getBoundingClientRect();
@@ -391,23 +505,28 @@ try {
   await call("Page.reload", { ignoreCache: true });
   await sleep(500);
   layout.persistedAfterReload = await evaluate(`getComputedStyle(document.documentElement).getPropertyValue('--rail-width').trim()`);
-  const canvasPersistent = aba.canvasSame && curve.canvasSame && playbackSamples.every((sample) => sample.canvasSame);
+  const canvasPersistent = aba.canvasSame && playbackSamples.every((sample) => sample.canvasSame);
   const report = {
     initialLoaded, initial, defaultRange, playbackSamples, playbackFrames, playbackMonotonic, playbackAdvanced,
+    playbackMaxTickStep, playbackMaxPresentationIntervalMs, playbackSteadyMaxPresentationIntervalMs,
+    playbackStartLatencyMs,
     playbackEndFrame, playbackRestartFrame, playbackRestartedAtEnd,
     scrubStartFrame, scrubFrameWhileHeld, scrubUpdatedWhileHeld,
     aborts, maxInflight, latestDesired, canvasPersistent, rangeEditing, curve, layout, alignment, transport,
-    dataFilterChoice, dataFilter, stackedInspector,
+    dataFilterChoice, dataFilter, stackedInspector, viewModes, timelineLod, groupToggle,
   };
   if (!initialLoaded || playbackSamples.some((sample) => !sample.loaded || !sample.canvas.every(Boolean))) throw new Error(JSON.stringify(report));
   if (aborts || maxInflight > 2) throw new Error(JSON.stringify(report));
   if (!defaultRange.playEnabled || defaultRange.selection === 'All' || defaultRange.boundaries === 'In — · Out —') throw new Error(JSON.stringify(report));
-  if (!latestDesired || !canvasPersistent || !playbackMonotonic || !playbackAdvanced || !playbackRestartedAtEnd || !scrubUpdatedWhileHeld) throw new Error(JSON.stringify(report));
+  if (!latestDesired || !canvasPersistent || !playbackMonotonic || !playbackAdvanced || playbackMaxTickStep > 4 || playbackStartLatencyMs > 500 || playbackSteadyMaxPresentationIntervalMs > 100 || !playbackRestartedAtEnd || !scrubUpdatedWhileHeld) throw new Error(JSON.stringify(report));
   if (!rangeEditing.setInUpdated || !rangeEditing.setOutUpdated || !rangeEditing.buttonRangeMatches || !rangeEditing.playRangeEnabled || !rangeEditing.shortcutInUpdated || !rangeEditing.shortcutOutUpdated || !rangeEditing.inputProtected) throw new Error(JSON.stringify(report));
   if (curve.legendCount !== 3 || curve.axis !== "sim_time" || curve.xLabel !== "Simulation time (s)" || curve.yLabel !== "Value (rad)" || curve.series.length !== 3 || curve.legends.some((item) => !item.includes("rad"))) throw new Error(JSON.stringify(report));
   if (curve.tooltipHidden || !curve.tooltip.includes(" s") || !/G\d+\/F\d+/.test(curve.tooltip) || !curve.tooltip.includes("rad") || !curve.tooltipHiddenAfterLeave || !curve.hoverDidNotRequestFrame || !curve.hoverKeptCursor || !curve.hoverKeptFrame) throw new Error(JSON.stringify(report));
   if (layout.before === layout.dragged || layout.dragged === layout.moved || layout.reset !== "270px" || layout.sceneBefore === layout.sceneMoved || layout.persistedAfterReload !== "270px" || layout.stored["rail-splitter"] !== 270) throw new Error(JSON.stringify(report));
   if (!stackedInspector.sceneVisible || !stackedInspector.stateVisible || !stackedInspector.ordered || !stackedInspector.selected) throw new Error(JSON.stringify(report));
+  if (!viewModes.curvesOnly || !viewModes.both || !viewModes.modeKeptCanvas || !viewModes.selected || !viewModes.cameraPicker || !viewModes.curvePicker || !viewModes.cameraSelection || !viewModes.curveSelection || !viewModes.outsideClose) throw new Error(JSON.stringify(report));
+  if (timelineLod.limit !== 100 || timelineLod.maximumCount > 100 || timelineLod.visibleFrameEstimate < 100 || timelineLod.visibleFrameEstimate > 101 || timelineLod.maxZoom - timelineLod.zoom > .251 || !timelineLod.request.includes('points_per_stream=100') || !timelineLod.request.includes('generation=')) throw new Error(JSON.stringify(report));
+  if (!groupToggle.initiallySelected || !groupToggle.visiblyDeselected || !groupToggle.restored || !groupToggle.styleChanged) throw new Error(JSON.stringify(report));
   if (alignment.rulerOffset !== 25 || alignment.timelineRulerHeight !== 25 || alignment.dimensions.headers[0] !== alignment.dimensions.timeline[0] || alignment.dimensions.headers[1] !== alignment.dimensions.timeline[1] || alignment.probes.some((probe) => probe.headerScroll !== probe.timelineScroll || Math.abs(probe.offset - probe.expected) > 1)) throw new Error(JSON.stringify(report));
   if (transport.delta > 1) throw new Error(JSON.stringify(report));
   if (!dataFilterChoice || !dataFilter?.streamStillListed || !dataFilter?.tracksRemoved) throw new Error(JSON.stringify(report));

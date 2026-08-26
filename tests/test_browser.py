@@ -68,6 +68,9 @@ def test_real_browser_executes_the_packaged_ui_and_renders_a_screenshot(
     assert 'data-track="' in result.stdout
     assert "Current cursor value" in result.stdout
     assert "Open failed" not in result.stdout
+    zoom_tag = result.stdout.split('id="timeline-zoom"', 1)[1].split(">", 1)[0]
+    assert 'max="1"' in zoom_tag
+    assert "disabled" in zoom_tag
     assert screenshot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert screenshot.stat().st_size > 10_000
 
@@ -107,6 +110,9 @@ def test_real_droid_browser_cdp_keeps_frames_and_timeline_rows_synchronized(tmp_
     assert report["canvasPersistent"] is True
     assert report["latestDesired"] is True
     assert report["playbackMonotonic"] is True
+    assert report["playbackMaxTickStep"] <= 4
+    assert report["playbackStartLatencyMs"] <= 500
+    assert report["playbackSteadyMaxPresentationIntervalMs"] <= 100
     assert report["playbackRestartedAtEnd"] is True
     assert report["scrubUpdatedWhileHeld"] is True
     assert report["defaultRange"]["playEnabled"] is True
@@ -114,6 +120,15 @@ def test_real_droid_browser_cdp_keeps_frames_and_timeline_rows_synchronized(tmp_
     assert report["stackedInspector"]["stateVisible"] is True
     assert report["stackedInspector"]["ordered"] is True
     assert report["stackedInspector"]["selected"] is True
+    assert report["viewModes"]["curvesOnly"] is True
+    assert report["viewModes"]["both"] is True
+    assert report["viewModes"]["modeKeptCanvas"] is True
+    assert report["viewModes"]["cameraSelection"] is True
+    assert report["viewModes"]["curveSelection"] is True
+    assert report["timelineLod"]["limit"] == 100
+    assert report["timelineLod"]["maximumCount"] <= 100
+    assert 100 <= report["timelineLod"]["visibleFrameEstimate"] <= 101
+    assert report["groupToggle"]["styleChanged"] is True
     assert report["rangeEditing"]["setInUpdated"] is True
     assert report["rangeEditing"]["setOutUpdated"] is True
     assert report["rangeEditing"]["buttonRangeMatches"] is True

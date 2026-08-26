@@ -7,22 +7,26 @@ from pathlib import Path
 import pytest
 
 from fastsim_fsr_viewer import cli as cli_module
+from fastsim_fsr_viewer.cache import PreparedFrameCache
 from fastsim_fsr_viewer.cli import main
 
-from ._fixture import write_fixture
+from ._fixture import COMPRESSED_RGB_FAILURES, write_fixture
 
 
 def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         main(["--version"])
     assert version_exit.value.code == 0
-    assert capsys.readouterr().out.strip() == "fsr_viewer 0.1.0a7"
+    assert capsys.readouterr().out.strip() == "fsr_viewer 0.1.0a10"
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
     assert help_exit.value.code == 0
     help_text = capsys.readouterr().out
     assert help_text.startswith("usage: fsr_viewer")
     assert "serve" in help_text and "desktop" in help_text
+    parsed = cli_module._parser().parse_args(["serve", "run.fsr", "--cache-workers", "3"])
+    assert parsed.cache_workers == 3
+    assert parsed.no_prepare_cache is False
 
     source = write_fixture(tmp_path / "run.fsr")
     assert main(["inspect", str(source), "--json"]) == 0
@@ -66,6 +70,74 @@ def test_cli_bounded_export_and_error_are_beginner_readable(tmp_path: Path, caps
     assert output.exists()
     assert main(["inspect", str(tmp_path / "missing.fsr")]) == 2
     assert "cannot open FSR input" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("encoding", ("jpeg", "png"))
+@pytest.mark.parametrize(("defect", "codec_detail"), COMPRESSED_RGB_FAILURES)
+def test_cli_reports_compressed_camera_decode_failures_without_a_traceback(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    encoding: str,
+    defect: str,
+    codec_detail: str,
+) -> None:
+    source = write_fixture(
+        tmp_path / f"{encoding}-{defect}.fsr",
+        rgb_encoding=encoding,
+        rgb_defect=defect,
+    )
+    output = tmp_path / f"{encoding}-{defect}.png"
+
+    assert (
+        main(
+            [
+                "export",
+                str(source),
+                "--format",
+                "png",
+                "--camera",
+                "overview",
+                "--output",
+                str(output),
+                "--generation",
+                "1",
+                "--tick",
+                "2",
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "typed payload could not be decoded safely" in captured.err
+    assert codec_detail in captured.err
+    assert "Traceback" not in captured.err
+    assert not output.exists()
+
+
+def test_serve_cache_budget_fails_before_inventory_writes_or_listener_start(tmp_path: Path, capsys) -> None:
+    source = write_fixture(tmp_path / "run.fsr")
+    cache_root = tmp_path / "cache"
+
+    assert (
+        main(
+            [
+                "serve",
+                str(source),
+                "--no-browser",
+                "--cache-dir",
+                str(cache_root),
+                "--cache-max-bytes",
+                "127",
+            ]
+        )
+        == 2
+    )
+    captured = capsys.readouterr()
+    assert "FSR Viewer:" not in captured.out
+    assert "inventory cannot fit" in captured.err
+    assert "Traceback" not in captured.err
+    assert PreparedFrameCache(cache_root).stats().namespace_count == 0
 
 
 def test_linux_desktop_integration_installs_only_under_explicit_xdg_root(tmp_path: Path, monkeypatch, capsys) -> None:

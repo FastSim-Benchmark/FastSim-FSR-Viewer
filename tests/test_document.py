@@ -3,8 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from fastsim_recording_format import FSRCodecError, FSRReader, FSRTypedReader
 
 from fastsim_fsr_viewer import FSRDocument, RangeQuery, ViewerInputError, ViewerStateError
+from fastsim_fsr_viewer.cache import PreparedFrameCache, PreparedFrameCacheError
 from fastsim_fsr_viewer.document import (
     _decimate_comparison_samples,
     _decode_embedded_numeric,
@@ -13,6 +15,7 @@ from fastsim_fsr_viewer.document import (
 )
 
 from ._fixture import (
+    COMPRESSED_RGB_FAILURES,
     DIGEST_A,
     DIGEST_B,
     focal_from_horizontal_fov,
@@ -38,7 +41,7 @@ def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
         assert streams["control.applied"]["kind"] == "control.applied"
         assert streams["control.applied"]["payload_codec"] == "fastsim-applied-control-frame-json-v1"
         assert streams["control.results"]["kind"] == "control.results"
-        assert document._replay is None  # noqa: SLF001 - proves the lazy boundary
+        assert document._typed_reader is None  # noqa: SLF001 - proves the lazy boundary
 
 
 def test_timeline_is_globally_ordered_filtered_and_cursor_paginated(tmp_path: Path) -> None:
@@ -79,7 +82,7 @@ def test_timeline_overview_is_bounded_but_spans_the_complete_long_recording_doma
             points_per_stream=31,
             include_gaps=False,
         )
-        assert document._replay is None  # noqa: SLF001 - overview must stay on the immutable index
+        assert document._typed_reader is None  # noqa: SLF001 - overview must stay on the immutable index
 
     assert overview["schema"] == "fastsim-fsr-viewer-timeline-overview/1"
     assert overview["source_record_count"] == count
@@ -193,6 +196,94 @@ def test_camera_frame_and_dynamic_record_level_calibration(tmp_path: Path) -> No
         assert calibration["profile"]["horizontal_fov_degrees"] == 65.0
         assert calibration["intrinsics"][0] == pytest.approx(focal_from_horizontal_fov(320, 65.0))
         assert calibration["translation"] == pytest.approx([2.2, -2.2, 1.6])
+
+
+@pytest.mark.parametrize("encoding", ("jpeg", "png"))
+def test_camera_frame_transparently_decodes_compressed_rgb(tmp_path: Path, encoding: str) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / f"{encoding}.fsr", rgb_encoding=encoding)) as document:
+        png, frame = document.camera_frame("overview", generation=1, tick=2, mode="exact")
+
+    assert png.startswith(b"\x89PNG\r\n\x1a\n")
+    assert frame["generation"] == 1
+    assert frame["tick"] == 2
+
+
+@pytest.mark.parametrize("encoding", ("jpeg", "png"))
+@pytest.mark.parametrize(("defect", "codec_detail"), COMPRESSED_RGB_FAILURES)
+def test_compressed_camera_decode_errors_are_viewer_input_errors_at_the_document_boundary(
+    tmp_path: Path,
+    encoding: str,
+    defect: str,
+    codec_detail: str,
+) -> None:
+    source = write_fixture(
+        tmp_path / f"{encoding}-{defect}.fsr",
+        rgb_encoding=encoding,
+        rgb_defect=defect,
+    )
+    with (
+        FSRDocument.open(source) as document,
+        pytest.raises(ViewerInputError, match="typed payload could not be decoded safely") as caught,
+    ):
+        document.camera_frame("overview", generation=1, tick=2, mode="exact")
+
+    assert isinstance(caught.value.__cause__, FSRCodecError)
+    assert codec_detail in str(caught.value.__cause__)
+
+
+def test_typed_camera_read_reuses_the_single_validated_format_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = write_fixture(tmp_path / "run.fsr")
+    calls = 0
+    original = FSRReader.__init__
+
+    def counted(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(FSRReader, "__init__", counted)
+    with FSRDocument.open(source) as document:
+        document.camera_frame("overview", generation=1, tick=2, mode="exact")
+    assert calls == 1
+
+
+def test_prepared_camera_cache_is_persistent_and_bypasses_payload_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = write_fixture(tmp_path / "run.fsr")
+    cache = PreparedFrameCache(tmp_path / "cache")
+    with FSRDocument.open(source) as document:
+        first = document.prepare_frame_cache(cache, workers=2)
+        expected_png, expected_metadata = document.camera_frame("overview", generation=1, tick=2, mode="exact")
+    assert first["generated_entries"] == 2
+    assert first["reused"] is False
+
+    with FSRDocument.open(source) as document:
+        second = document.prepare_frame_cache(cache, workers=2)
+
+        def forbidden_read(self, ref):
+            del self, ref
+            raise AssertionError("prepared camera frame must not decode the raw FSR payload")
+
+        monkeypatch.setattr(FSRTypedReader, "read", forbidden_read)
+        actual_png, actual_metadata = document.camera_frame("overview", generation=1, tick=2, mode="exact")
+    assert second["generated_entries"] == 0
+    assert second["reused"] is True
+    assert actual_png == expected_png
+    assert actual_metadata == expected_metadata
+
+
+def test_prepared_camera_inventory_fails_before_writes_when_namespace_budget_is_impossible(tmp_path: Path) -> None:
+    cache = PreparedFrameCache(tmp_path / "cache")
+    with (
+        FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document,
+        pytest.raises(PreparedFrameCacheError, match="inventory cannot fit"),
+    ):
+        document.prepare_frame_cache(cache, workers=1, max_namespace_bytes=127)
+
+    assert cache.stats().namespace_count == 0
 
 
 def test_camera_calibration_fails_closed_when_same_tick_extrinsics_are_missing(tmp_path: Path) -> None:

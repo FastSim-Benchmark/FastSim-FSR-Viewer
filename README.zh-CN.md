@@ -5,6 +5,10 @@
 FastSim FSR Viewer 是用于检查 `.fsr` 录制文件的独立应用。它可以验证录制文件、
 浏览同步的相机与状态时间线，并在不启动 FastSim 或任何仿真器的情况下导出指定范围。
 
+Viewer 在架构上就是无仿真器的。它只依赖 `fastsim-recording-format` 提供的 FSR 容器
+与类型化解码接口，对 Replay 插件的依赖为零。Replay 是另一条更高层的工作流：它会启动
+仿真器、重新施加轨迹并再次渲染；Viewer 只读取 FSR 中已经记录的像素和数据。
+
 Viewer 与 Record 插件保持独立。Record 位于数据生产链路，只负责有界异步写入；Viewer
 只在录制文件生成后运行。因此，安装 Viewer 不会向仿真进程增加任何 import、线程、队列
 或渲染工作。
@@ -12,36 +16,37 @@ Viewer 与 Record 插件保持独立。Record 位于数据生产链路，只负�
 ```mermaid
 flowchart LR
     R[FastSim Record 插件] -->|追加写入| F[(run.fsr)]
-    F --> V[FSR 完整性读取器]
+    F --> V[FSR 校验与类型化解码]
+    V --> P[预处理帧缓存]
     V --> I[索引时间线]
-    I --> D[Replay 类型化解码器]
-    D --> C[命令行]
-    D --> S[本机回环服务]
+    P --> S[本机回环读取服务]
+    I --> S
+    V --> C[命令行]
     S --> W[独立 Web 应用]
-    D --> E[有界导出]
+    V --> E[有界导出]
 ```
 
 ## 安装
 
-支持 Python 3.11 和 3.12。不需要安装 FastSim Runtime、UniRoboSim、Isaac Lab、
-MuJoCo 或 PyBullet。
+支持 Python 3.11 和 3.12。不需要安装 FastSim Runtime、Replay 插件、UniRoboSim、
+Isaac Lab、MuJoCo 或 PyBullet。
 
-在相关包发布到软件源之前，先从 FastSim Plugins 仓库安装两个不依赖仿真 SDK 的包，
+在相关包发布到软件源之前，先从 FastSim Plugins 仓库安装无仿真 SDK 依赖的格式包，
 再安装 Viewer：
 
 ```bash
 git clone https://github.com/FastSim-Benchmark/FastSim-Plugins.git
-python -m pip install \
-  ./FastSim-Plugins/packages/fastsim-recording-format \
-  ./FastSim-Plugins/packages/fastsim-plugin-replay
+python -m pip install './FastSim-Plugins/packages/fastsim-recording-format[images]'
 
 git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a7` 精确依赖官方 Replay `0.2.10`；该版本与 FastSim Core
-`0.1.0a12` 对齐。Viewer 只安装 Replay 不依赖 SDK 的离线读取部分，不会安装 FastSim Core
-或任何仿真后端。Replay 0.2.10 支持精确 pin 的 FSR 0.2.0 离线读取合同。
+Viewer `0.1.0a10` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
+无仿真器的类型化解码都由该包提供。Viewer 把已经校验完成的公共 `FSRReader` 交给类型化
+解码器，因此读取相机或状态时不会再次扫描整份录制。图像 extra 可以读取 Recorder 默认的
+JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
+控制插件或任何仿真后端。
 
 源码开发环境：
 
@@ -60,8 +65,9 @@ python -m mypy src/fastsim_fsr_viewer
 fsr_viewer /absolute/path/to/run.fsr
 ```
 
-该命令先完成全量完整性校验，再在空闲回环端口启动带会话令牌的本地服务，并自动打开 Web
-界面。如果只想校验文件并输出完整性、结束状态、流、Gap 和 Manifest 摘要，而不打开浏览器：
+该命令先完成全量完整性校验，再预处理持久化相机帧缓存，然后在空闲回环端口启动带会话
+令牌的本地服务，最后才自动打开 Web 界面。如果只想校验文件并输出完整性、结束状态、流、
+Gap 和 Manifest 摘要，而不打开浏览器：
 
 ```bash
 fsr_viewer inspect ./records/run.fsr
@@ -74,11 +80,51 @@ fsr_viewer inspect ./records/run.fsr --json
 fsr_viewer serve ./records/run.fsr
 ```
 
+### 预处理帧缓存
+
+`serve` 默认在界面打开前预处理全部已录制 RGB 帧。第一次打开时，它会把 raw RGB24、
+JPEG 或 PNG 记录
+解码为可复用的 PNG 条目并显示进度；再次打开同一文件时会直接复用已经完成的缓存命名空间，
+交互式帧请求也会优先读取缓存。这样，大规模顺序解码发生在可见的启动阶段，而不是在拖动
+时间线或播放时反复产生卡顿。
+
+默认目录遵循 XDG 基础目录约定：
+
+```text
+${XDG_CACHE_HOME:-~/.cache}/fastsim-fsr-viewer/prepared-frames
+```
+
+缓存只保存派生数据。通过校验的 FSR 始终是唯一事实来源，导出仍从 FSR 读取；缓存条目
+缺失、过期或损坏只会被视为未命中，不会被判定为录制文件损坏。缓存命名空间与源文件
+摘要和编解码设置绑定，因此可以安全地删除或重建整个缓存。
+
+`serve` 提供以下缓存选项：
+
+| 选项 | 作用 |
+| --- | --- |
+| `--cache-dir PATH` | 指定预处理帧缓存根目录 |
+| `--rebuild-cache` | 丢弃并重新生成当前录制的预处理帧 |
+| `--no-prepare-cache` | 跳过启动预处理，改为访问时按需生成 |
+| `--cache-workers N` | 设置有界 PNG 预处理并发数 |
+| `--cache-max-bytes BYTES` | 限制本地缓存空间并清理较旧命名空间 |
+
+示例：
+
+```bash
+fsr_viewer serve run.fsr --cache-workers 4
+fsr_viewer serve run.fsr --cache-dir /mnt/fast-cache --rebuild-cache
+```
+
 打开文件后默认选中完整时间线。直接拖动左右两个蓝色区间标记即可缩短范围，也可以拖动
 红色播放线后点击 **Set In**（或按 `I`）和 **Set Out**（或按 `O`）。**Play range** 只播放
 选定区间。播放及拖动红色播放线时，相机画面都会持续刷新；播放线位于末尾时再次播放会从
 开头重新开始。点击数据轨道上的点只会打开记录详情，不会移动播放线或区间。右侧检查器
 固定为上方 Scene、下方 State，选择实体后可以直接查看状态，不需要切换标签页。
+
+工作区支持 Camera、Curves 和 Both 三种模式；Both 模式通过可拖动分隔线同时显示相机与
+数值曲线。相机和曲线使用带复选框的有界下拉菜单。每条可见时间线最多绘制 100 个自适应
+采样点；缩放或平移后会针对当前窗口重新加载细节，并在可视范围约为 100 个仿真帧时停止
+继续放大。
 
 要在 Linux 中启用双击打开，当前用户只需执行一次：
 
@@ -177,18 +223,17 @@ schema 数、JSON 节点数和嵌套深度限制。
 - 输入必须是使用 no-follow 方式打开的普通文件。
 - 文件内文本只会以文本显示，不会被 import、求值、执行、解压为路径或作为 URI 请求。
 - 前端不包含 CDN 脚本、远程字体、统计代码或外部链接。
-- payload 只在需要时通过官方 Replay 离线 API 解码。
+- payload 由 `fastsim-recording-format` 中无仿真器的类型化 API 解码。
 - 时间跳转使用已验证索引，并且只返回有界分页。
 - 浏览器服务只监听回环地址，并要求随机会话令牌。
-- 服务关闭时先拒绝新请求、排空已接收请求，再关闭两个固定文件句柄和监听端口。
+- 服务关闭时先拒绝新请求、排空已接收请求，再关闭固定输入句柄和监听端口。
 - 即使指定 `--force`，也禁止通过原路径、软链接或硬链接把导出结果覆盖到输入 FSR。
 - MP4 导出持续排空编码器诊断输出；编码超时会强制回收进程，并且不会发布半成品。
 
 首次打开需要执行一次 O(文件大小) 的完整性验证，这是有意保留的安全边界；它不会把媒体
-payload 全部载入内存。Viewer 常驻一个格式索引，官方 Replay 类型化读取器只在第一次读取
-类型化数据时创建。Replay 0.2.10 没有共享已有已验证索引的公共构造接口，因此本版本明确
-不访问 Replay 私有实现。未来 Replay 提供统一索引 facade 后，可以在不改变 Viewer API
-或 FSR 格式的情况下去掉第二份验证索引。
+payload 全部载入内存。Viewer 会把已经完成校验的公共 `FSRReader` 直接交给类型化解码器；
+索引读取和类型化读取共用同一个读取器并串行访问，不读取私有字段，也不再构造第二份校验
+索引。预处理 PNG 是隔离、可重建的派生数据，永远不能替代 FSR 校验。
 
 ## 当前发布状态
 
@@ -214,15 +259,16 @@ Timeline/Curves 中整条轨道的显示，不会删除 FSR 数据，也不会�
 
 播放链路使用持久 Canvas、精确 RGB 时钟、latest-wins 上屏策略、有界并发请求、向前预取，
 以及按字节限制的解码帧与 Blob 两级 LRU 缓存。帧响应带私有且不可变的缓存语义，因此页面缓存
-淘汰后浏览器仍可复用。该边界允许未来替换为签名 URL/CDN 传输；本版不宣称已经实现共享
-CDN、离线缓存或云端分片媒体服务。
+淘汰后浏览器仍可复用。服务端预处理帧缓存可跨 Viewer 会话持久存在，并且是本地、摘要绑定、
+可重建的。该边界允许未来替换为签名 URL/CDN 传输；本版不宣称已经实现共享 CDN 或云端
+分片媒体服务。
 
 导出作业有界、私有 `.part` 文件只在成功后原子发布、会过期，取消后拒绝下载。尚未支持
 两份录制对比、浏览器拖放或可恢复/持久化作业。
 
 以下项目仍是发布门禁，不能视为已完成：
 
-- 三个后端 Replay 输出仍需使用含相机流的 FSR 验收（已有旧输出不含相机流）；
+- 三个仿真后端重新渲染得到的录制仍需使用含相机流的 FSR 验收（已有旧输出不含相机流）；
 - 一段留存的短验收录像；
 - macOS 与 Windows 原生文件关联包；
 - 在已经打开的浏览器页面中拖入文件；

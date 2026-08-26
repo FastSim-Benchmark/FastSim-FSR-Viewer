@@ -6,6 +6,12 @@ FastSim FSR Viewer is a standalone application for inspecting `.fsr` recordings.
 validates the recording, opens synchronized camera and state timelines, and exports a
 bounded selection without starting FastSim or a simulator.
 
+The Viewer is simulator-free by construction. It depends on the FSR container and
+typed-decoding APIs in `fastsim-recording-format`; it has zero dependency on the
+Replay plugin. Replay is a separate, higher-level workflow that starts a simulator to
+reapply recorded trajectories and render them again. The Viewer only reads pixels and
+data that are already present in the FSR.
+
 The Viewer is deliberately separate from the Record plugin. Record stays on the data
 production path and performs bounded asynchronous writes. The Viewer runs only after a
 recording exists, so installing it introduces no imports, threads, queues, or rendering
@@ -14,37 +20,39 @@ work into a simulation process.
 ```mermaid
 flowchart LR
     R[FastSim Record plugin] -->|append-only write| F[(run.fsr)]
-    F --> V[FSR integrity reader]
+    F --> V[FSR validation and typed decoding]
+    V --> P[Prepared-frame cache]
     V --> I[Indexed timeline]
-    I --> D[Replay typed decoder]
-    D --> C[CLI]
-    D --> S[Loopback service]
+    P --> S[Loopback read service]
+    I --> S
+    V --> C[CLI]
     S --> W[Independent Web app]
-    D --> E[Bounded exports]
+    V --> E[Bounded exports]
 ```
 
 ## Installation
 
-Python 3.11 and 3.12 are supported. No FastSim Runtime, UniRoboSim, Isaac Lab,
-MuJoCo, or PyBullet installation is required.
+Python 3.11 and 3.12 are supported. No FastSim Runtime, Replay plugin, UniRoboSim,
+Isaac Lab, MuJoCo, or PyBullet installation is required.
 
-Until the packages are published to an index, install the two SDK-free dependencies
+Until the packages are published to an index, install the SDK-free format package
 from the FastSim Plugins checkout and then install this repository:
 
 ```bash
 git clone https://github.com/FastSim-Benchmark/FastSim-Plugins.git
-python -m pip install \
-  ./FastSim-Plugins/packages/fastsim-recording-format \
-  ./FastSim-Plugins/packages/fastsim-plugin-replay
+python -m pip install './FastSim-Plugins/packages/fastsim-recording-format[images]'
 
 git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a7` pins official Replay `0.2.10`, the release aligned with FastSim Core
-`0.1.0a12`. The Viewer installs only Replay's SDK-free offline dependency surface; it
-does not install FastSim Core or a simulator backend. Replay 0.2.10 supports the
-pinned FSR 0.2.0 offline-reader contract.
+Viewer `0.1.0a10` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
+validation, the indexed reader, and simulator-free typed decoding. The Viewer gives
+the typed decoder its already validated public `FSRReader`, so camera and state reads
+do not scan the recording a second time. The image extra decodes the Recorder's
+default JPEG and optional PNG frames while preserving legacy raw RGB24 support.
+Installing the Viewer does not install
+FastSim Core, a control plugin, or a simulator backend.
 
 For source development:
 
@@ -64,10 +72,10 @@ for `serve`):
 fsr_viewer /absolute/path/to/run.fsr
 ```
 
-The command performs full integrity validation first, starts a token-protected
-loopback service on an available port, and opens the local Web application. To
-validate a recording and print its integrity, completion, stream, gap, and manifest
-summary without opening a browser:
+The command performs full integrity validation first, prepares the persistent camera
+frame cache, starts a token-protected loopback service on an available port, and only
+then opens the local Web application. To validate a recording and print its integrity,
+completion, stream, gap, and manifest summary without opening a browser:
 
 ```bash
 fsr_viewer inspect ./records/run.fsr
@@ -80,12 +88,54 @@ The explicit equivalent is:
 fsr_viewer serve ./records/run.fsr
 ```
 
+### Prepared-frame cache
+
+`serve` prepares all recorded RGB frames before the UI opens by default. The first
+open decodes raw RGB24, JPEG, or PNG records into reusable PNG entries while reporting progress;
+subsequent opens reuse the completed cache namespace, and interactive frame requests
+check that cache first. This moves the large sequential decode cost to a visible
+startup phase instead of repeatedly paying it while scrubbing or playing.
+
+The default location follows the XDG base-directory convention:
+
+```text
+${XDG_CACHE_HOME:-~/.cache}/fastsim-fsr-viewer/prepared-frames
+```
+
+The cache contains derived data only. The validated FSR remains the source of truth,
+exports continue to read from it, and a missing, stale, or damaged cache entry is a
+cache miss rather than a recording error. Cache namespaces are bound to the source
+file digest and codec settings, so the entire cache can be removed or rebuilt safely.
+
+The `serve` cache controls are:
+
+| Option | Effect |
+| --- | --- |
+| `--cache-dir PATH` | Use a specific prepared-frame cache root |
+| `--rebuild-cache` | Discard and regenerate this recording's prepared frames |
+| `--no-prepare-cache` | Skip the startup pass and prepare frames lazily on demand |
+| `--cache-workers N` | Set bounded PNG preparation concurrency |
+| `--cache-max-bytes BYTES` | Bound local cache storage and clean older namespaces |
+
+For example:
+
+```bash
+fsr_viewer serve run.fsr --cache-workers 4
+fsr_viewer serve run.fsr --cache-dir /mnt/fast-cache --rebuild-cache
+```
+
 The complete recording is selected by default. Drag either blue range handle to trim
 the interval, or drag the red playhead and press **Set In** (`I`) or **Set Out** (`O`).
 **Play range** plays only the selected interval. Playback and playhead scrubbing update
 camera frames continuously; replaying from the end restarts at the beginning. Selecting
 a data point opens its details without moving the playhead or interval. The right
 inspector keeps Scene above State so selecting an entity immediately exposes its state.
+
+The workspace supports Camera, Curves, and Both modes. Both keeps the camera and
+numeric plots visible together with a draggable divider. Camera and curve selection
+uses bounded checkbox dropdowns. Timeline tracks render no more than 100 adaptively
+sampled points per visible stream; zooming or panning reloads detail for that exact
+window, and zoom stops before fewer than approximately 100 simulation frames remain.
 
 To enable Linux double-click opening for the current user, run this once:
 
@@ -194,7 +244,7 @@ frame, stream, schema, node, and nesting limits supplied by
 - Embedded text is displayed as text. It is never imported, evaluated, executed,
   extracted as a pathname, or fetched as a URI.
 - The frontend contains no CDN scripts, fonts, analytics, or outbound links.
-- Payloads are decoded on demand by the official Replay offline API.
+- Payloads are decoded by the simulator-free typed API in `fastsim-recording-format`.
 - Timeline seeks use the validated index and return bounded pages.
 - The browser service binds to loopback and requires a random session token.
 - Closing the service rejects new requests, drains accepted handlers, and only then
@@ -205,11 +255,11 @@ frame, stream, schema, node, and nesting limits supplied by
   encoder without publishing a partial file.
 
 Initial container validation is intentionally an O(file size) integrity operation.
-It does not load media payloads into memory. The Viewer maintains one format index;
-the official typed Replay reader is instantiated only on the first typed read. A
-future Replay index facade can remove the second validated index without changing the
-Viewer API or FSR format. Replay 0.2.10 has no public constructor that shares an existing
-validated FSR index, so this release deliberately does not reach into Replay internals.
+It does not load media payloads into memory. The Viewer gives the typed decoder the
+exact public `FSRReader` that already passed complete validation. Index and typed
+reads are serialized on that shared reader; there is no private-field access and no
+second validated index. Prepared PNGs are isolated, rebuildable derivatives and are
+never accepted as a replacement for FSR validation.
 
 ## Current release status
 
@@ -242,9 +292,10 @@ from the FSR or silently change export input.
 Playback uses a persistent canvas, exact RGB clocks, latest-wins presentation,
 bounded concurrent fetches, ahead prefetch, and byte-bounded decoded-frame and Blob
 LRU caches. Frame responses are private and immutable so the browser may reuse them
-after the page cache evicts an item. This boundary is compatible with a future
-signed-URL/CDN transport, but this release does not claim a shared CDN, offline cache,
-or segmented cloud media service.
+after the page cache evicts an item. The server-side prepared-frame cache persists
+between Viewer sessions; it is local, digest-bound, and rebuildable. This boundary is
+compatible with a future signed-URL/CDN transport, but this release does not claim a
+shared CDN or segmented cloud media service.
 
 Jobs are bounded, write private `.part` files, atomically publish only on success,
 expire, and reject downloads after cancellation. The Viewer does not yet provide
@@ -252,8 +303,8 @@ two-recording comparison, browser drag/drop, or resumable/persistent jobs.
 
 The following remain release gates rather than completed claims:
 
-- camera-enabled acceptance for the three backend Replay outputs (the retained older
-  Replay outputs contain no camera streams);
+- camera-enabled acceptance for recordings rerendered by each of the three simulator
+  backends (the retained older outputs contain no camera streams);
 - a short retained acceptance recording;
 - native macOS and Windows file association packages;
 - drag-and-drop of a file into an already open browser session;
