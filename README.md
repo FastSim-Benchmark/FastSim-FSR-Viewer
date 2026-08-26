@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a1` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
+Viewer `0.2.0a2` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
 validation, the indexed reader, and simulator-free typed decoding. The Viewer gives
 the typed decoder its already validated public `FSRReader`, so camera and state reads
 do not scan the recording a second time. The image extra decodes the Recorder's

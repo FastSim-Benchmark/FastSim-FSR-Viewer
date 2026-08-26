@@ -290,6 +290,17 @@
           <button id="export-close" class="ghost" type="button" aria-label="Close export dialog">×</button>
         </header>
 
+        <div class="export-kind" role="group" aria-label="Export type">
+          <button id="export-kind-recording" class="export-kind-option active" type="button" aria-pressed="true">
+            <strong>Recording files</strong>
+            <span>FSR, JSONL, CSV and MP4</span>
+          </button>
+          <button id="export-kind-training" class="export-kind-option" type="button" aria-pressed="false">
+            <strong>Training datasets</strong>
+            <span>LeRobot, RLDS, robomimic and Diffusion Policy</span>
+          </button>
+        </div>
+
         <div class="export-grid">
           <label>Format
             <select id="export-format">

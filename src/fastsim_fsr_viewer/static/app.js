@@ -28,6 +28,18 @@ const TRAINING_FORMAT_IDS = new Set([
   "robomimic-hdf5",
   "diffusion-policy-zarr",
 ]);
+const RECORDING_FORMAT_IDS = ["fsr", "bundle", "jsonl", "csv", "mp4"];
+const EXPORT_FORMAT_LABELS = new Map([
+  ["fsr", "FSR subset"],
+  ["bundle", "JSONL + CSV bundle"],
+  ["jsonl", "JSONL"],
+  ["csv", "CSV"],
+  ["mp4", "MP4"],
+  ["lerobot-v3", "LeRobotDataset v3"],
+  ["rlds-tfds", "RLDS / TFDS"],
+  ["robomimic-hdf5", "robomimic HDF5"],
+  ["diffusion-policy-zarr", "Diffusion Policy Zarr"],
+]);
 const state = {
   streams: [],
   cameras: [],
@@ -104,6 +116,7 @@ const state = {
     "Events",
     "Other",
   ]),
+  exportKind: "recording",
 };
 
 async function boot() {
@@ -2530,11 +2543,37 @@ async function downloadTrainingJob(
   toast(`${label} downloaded.`);
 }
 
+function populateExportFormatOptions() {
+  const format = $("export-format"),
+    previousFormat = format.value,
+    ids = state.exportKind === "training" ? [...TRAINING_FORMAT_IDS] : RECORDING_FORMAT_IDS;
+  format.replaceChildren();
+  ids.forEach((formatId) => {
+    const descriptor = state.trainingFormats.find((item) => item.id === formatId),
+      label = descriptor?.label || EXPORT_FORMAT_LABELS.get(formatId) || formatId,
+      option = new Option(label, formatId);
+    if (descriptor && !descriptor.available) {
+      option.disabled = true;
+      option.textContent = `${label} — install training extras`;
+    }
+    format.add(option);
+  });
+  const previousOption = ids.includes(previousFormat)
+      ? format.querySelector(`option[value="${previousFormat}"]`)
+      : null,
+    selectedOption = previousOption && !previousOption.disabled
+      ? previousOption
+      : [...format.options].find((option) => !option.disabled);
+  if (selectedOption) format.value = selectedOption.value;
+  updateExportKindButtons();
+}
+
 function populateExportOptions() {
   const stream = $("export-stream"),
     streams = $("export-streams"),
     camera = $("export-camera"),
     cameras = $("export-cameras");
+  populateExportFormatOptions();
   stream.replaceChildren();
   streams.replaceChildren();
   camera.replaceChildren();
@@ -2554,12 +2593,22 @@ function populateExportOptions() {
     camera.add(new Option(item.camera, item.camera, index === 0, index === 0));
     cameras.add(new Option(item.camera, item.camera, true, true));
   });
-  state.trainingFormats.forEach((descriptor) => {
-    const option = $("export-format").querySelector(`option[value="${descriptor.id}"]`);
-    if (!option) return;
-    option.disabled = !descriptor.available;
-    option.textContent = descriptor.available ? descriptor.label : `${descriptor.label} — install training extras`;
-  });
+}
+
+function updateExportKindButtons() {
+  for (const kind of ["recording", "training"]) {
+    const button = $(`export-kind-${kind}`),
+      active = state.exportKind === kind;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  }
+}
+
+function setExportKind(kind) {
+  if (kind !== "recording" && kind !== "training") return;
+  state.exportKind = kind;
+  populateExportFormatOptions();
+  updateExportForm();
 }
 
 function trainingFormatReady(descriptor, includeCameras, selectedCameraCount) {
@@ -3134,6 +3183,8 @@ $("curve-fit").onclick = () => {
 $("export-open").onclick = openExportDialog;
 $("export-close").onclick = closeExportDialog;
 $("export-cancel").onclick = closeExportDialog;
+$("export-kind-recording").onclick = () => setExportKind("recording");
+$("export-kind-training").onclick = () => setExportKind("training");
 $("export-format").onchange = updateExportForm;
 $("export-range").onchange = updateExportForm;
 $("export-camera-mode").onchange = updateExportForm;

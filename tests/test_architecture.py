@@ -131,6 +131,8 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
         "export-open",
         "export-dialog",
         "export-form",
+        "export-kind-recording",
+        "export-kind-training",
         "export-format",
         "export-range",
         "export-limit",
@@ -180,6 +182,8 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
     for format_id in ("lerobot-v3", "rlds-tfds", "robomimic-hdf5", "diffusion-policy-zarr"):
         assert f'value="{format_id}"' in page
         assert f'"{format_id}"' in app
+    assert ">Training datasets</strong>" in page
+    assert 'setExportKind("training")' in app
     assert 'id="export-task" type="text" maxlength="4096"' in page
     assert "request.robot_type = robotType" in app
     assert "trainingFormatReady" in app

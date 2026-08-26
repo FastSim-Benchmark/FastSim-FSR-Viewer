@@ -1320,6 +1320,49 @@ dialog::backdrop {
   padding: 16px;
 }
 
+.export-kind {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 14px 16px 0;
+}
+
+.export-kind-option {
+  display: grid;
+  gap: 3px;
+  min-height: 60px;
+  padding: 10px 12px;
+  text-align: left;
+  border-color: var(--border-strong);
+  background: #161b20;
+}
+
+.export-kind-option strong {
+  color: #dce1e7;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.export-kind-option span {
+  overflow: hidden;
+  color: #8f99a5;
+  font-size: 11px;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.export-kind-option:hover {
+  border-color: #637183;
+  background: #1c2228;
+}
+
+.export-kind-option.active {
+  border-color: #3d82bb;
+  background: #172635;
+  box-shadow: inset 3px 0 #69a7df;
+}
+
 .export-grid label {
   gap: 7px;
   color: #a2abb7;

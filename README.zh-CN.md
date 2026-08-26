@@ -42,7 +42,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a1` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
+Viewer `0.2.0a2` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
 无仿真器的类型化解码都由该包提供。Viewer 把已经校验完成的公共 `FSRReader` 交给类型化
 解码器，因此读取相机或状态时不会再次扫描整份录制。图像 extra 可以读取 Recorder 默认的
 JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
