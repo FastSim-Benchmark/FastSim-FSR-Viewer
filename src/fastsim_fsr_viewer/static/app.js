@@ -113,13 +113,21 @@ async function boot() {
   state.workspace = workspace;
   state.streams.forEach((stream) => state.selected.add(stream.stream_id));
   state.cameras.forEach((camera) => state.visibleCameras.add(camera.camera));
-  $("health").className = "health ok";
+  $("health").className = "badge online";
   $("health").textContent = "Verified";
+  $("recording-summary").dataset.state = "ready";
   $("file-name").textContent = inspect.file.name;
   $("file-size").textContent = formatBytes(inspect.file.size_bytes);
-  $("metric-integrity").textContent = inspect.integrity.primary_integrity;
+  const integrity = String(inspect.integrity.primary_integrity || "unknown");
+  $("metric-integrity").textContent = titleCase(integrity);
+  $("metric-integrity").className = "";
+  $("metric-integrity").dataset.tone =
+    integrity === "complete" ? "online" : integrity === "degraded" ? "warning" : "neutral";
   $("metric-records").textContent = inspect.counts.records.toLocaleString();
+  $("metric-records").className = "";
   $("metric-cameras").textContent = String(state.cameras.length);
+  $("metric-cameras").className = "";
+  $("stream-count").textContent = `${state.streams.length.toLocaleString()} available`;
   $("manifest").textContent = JSON.stringify(
     { manifest: inspect.manifest, integrity: inspect.integrity },
     null,
@@ -267,10 +275,17 @@ function renderStreams() {
         renderCurvePicker();
         refreshTimeline().then(refreshCurves).catch(showError);
       };
-      const name = document.createElement("span");
+      const copy = document.createElement("span"),
+        name = document.createElement("strong"),
+        kind = document.createElement("span");
+      copy.className = "stream-copy";
       name.className = "stream-name";
       name.textContent = stream.stream_id;
-      row.append(check, name);
+      kind.className = "stream-kind";
+      kind.dataset.kind = groupFor(stream).toLowerCase();
+      kind.textContent = `${titleCase(stream.kind || typeFor(stream, 1))} / ${Number(stream.record_count || 0).toLocaleString()} records`;
+      copy.append(name, kind);
+      row.append(check, copy);
       root.append(row);
     });
 }
@@ -304,18 +319,163 @@ function renderCameraPicker() {
       : count
         ? `${count} camera${count === 1 ? "" : "s"}`
         : "No cameras";
+  $("camera-selection-summary").textContent = state.cameras.length
+    ? `${count} of ${state.cameras.length} visible`
+    : "No RGB streams in this recording";
 }
+
+function titleCase(value) {
+  return String(value || "")
+    .replace(/[._-]+/g, " ")
+    .replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function entityKindLabel(kind) {
+  return {
+    robots: "Robot",
+    objects: "Object",
+    entities: "Entity",
+    scenes: "Scene",
+    sensors: "Sensor",
+    recording: "FSR",
+  }[kind] || titleCase(kind || "Entity");
+}
+
+function stateScalar(value) {
+  const node = document.createElement("code");
+  node.className = "state-value";
+  node.dataset.type = value === null ? "null" : typeof value;
+  node.textContent = value === null ? "null" : typeof value === "string" ? value : String(value);
+  return node;
+}
+
+function stateValue(value, depth = 0) {
+  if (value === null || typeof value !== "object") return stateScalar(value);
+  if (depth >= 3) {
+    const serialized = JSON.stringify(value),
+      bounded = serialized.length > 2_048 ? `${serialized.slice(0, 2_048)}…` : serialized,
+      fallback = stateScalar(bounded);
+    fallback.dataset.type = "summary";
+    return fallback;
+  }
+  if (Array.isArray(value)) {
+    const simple = value.every((item) => item === null || typeof item !== "object"),
+      root = document.createElement(simple ? "div" : "ol");
+    root.className = simple ? "state-array" : "state-list";
+    value.slice(0, simple ? 48 : 16).forEach((item, index) => {
+      if (simple) {
+        const token = stateScalar(item);
+        token.title = `Index ${index}`;
+        root.append(token);
+      } else {
+        const row = document.createElement("li");
+        row.append(stateValue(item, depth + 1));
+        root.append(row);
+      }
+    });
+    if (value.length > (simple ? 48 : 16)) {
+      const omitted = document.createElement(simple ? "span" : "li");
+      omitted.className = "state-omitted";
+      omitted.textContent = `+${value.length - (simple ? 48 : 16)} more`;
+      root.append(omitted);
+    }
+    return root;
+  }
+  const fields = document.createElement("dl"),
+    entries = Object.entries(value);
+  fields.className = "state-fields";
+  entries
+    .slice(0, 32)
+    .forEach(([key, nested]) => {
+      const row = document.createElement("div"),
+        term = document.createElement("dt"),
+        detail = document.createElement("dd");
+      term.textContent = key;
+      detail.append(stateValue(nested, depth + 1));
+      row.append(term, detail);
+      fields.append(row);
+    });
+  if (entries.length > 32) {
+    const row = document.createElement("div"),
+      term = document.createElement("dt"),
+      detail = document.createElement("dd");
+    term.textContent = "More";
+    detail.append(stateScalar(`${entries.length - 32} fields omitted`));
+    row.append(term, detail);
+    fields.append(row);
+  }
+  return fields;
+}
+
+function renderStateMessage(title, detail, tone = "neutral") {
+  const root = $("entity-state"),
+    message = document.createElement("div"),
+    heading = document.createElement("strong"),
+    copy = document.createElement("span");
+  message.className = `empty-state compact ${tone}`;
+  heading.textContent = title;
+  copy.textContent = detail;
+  message.append(heading, copy);
+  root.replaceChildren(message);
+}
+
+function renderEntityState(values) {
+  const root = $("entity-state");
+  root.replaceChildren();
+  if (!Array.isArray(values) || !values.length) {
+    renderStateMessage("No recorded state", "No value was committed for this entity at the current position.");
+    return;
+  }
+  values.forEach((item, index) => {
+    const card = document.createElement("article"),
+      header = document.createElement("header"),
+      title = document.createElement("strong"),
+      meta = document.createElement("span"),
+      body = document.createElement("div"),
+      label = item?.channel || item?.stream_id || item?.track?.name || `Record ${index + 1}`,
+      unit = item?.unit,
+      shape = Array.isArray(item?.shape) ? item.shape.join(" × ") : null,
+      value = Object.hasOwn(item || {}, "value")
+        ? item.value
+        : Object.hasOwn(item || {}, "record")
+          ? item.record
+          : item;
+    card.className = "state-card";
+    title.textContent = label;
+    meta.textContent = [shape ? `${shape} values` : null, unit && unit !== "—" ? unit : null]
+      .filter(Boolean)
+      .join(" · ");
+    body.className = "state-card-body";
+    body.append(stateValue(value));
+    header.append(title, meta);
+    card.append(header, body);
+    root.append(card);
+  });
+}
+
 function renderHierarchy() {
   const root = $("hierarchy");
   root.replaceChildren();
   const values = state.workspace.hierarchy.length
     ? state.workspace.hierarchy
     : [{ id: "recording", label: "Recording", kind: "FSR" }];
+  $("entity-count").textContent = `${values.length} ${values.length === 1 ? "entity" : "entities"}`;
   values.forEach((entity) => {
     const button = document.createElement("button");
     button.className = `entity-row${state.selectedEntity === entity.id ? " selected" : ""}`;
+    button.dataset.kind = entity.kind || "entities";
     button.setAttribute("aria-pressed", String(state.selectedEntity === entity.id));
-    button.textContent = entity.label;
+    const kind = document.createElement("span"),
+      copy = document.createElement("span"),
+      label = document.createElement("strong"),
+      path = document.createElement("span");
+    kind.className = "entity-kind";
+    kind.textContent = entityKindLabel(entity.kind);
+    copy.className = "entity-copy";
+    label.textContent = entity.label;
+    path.textContent = entity.id;
+    copy.append(label, path);
+    button.append(kind, copy);
     button.onclick = async () => {
       state.selectedEntity = entity.id;
       renderHierarchy();
@@ -326,6 +486,7 @@ function renderHierarchy() {
       const item = semanticClock();
       if (!item) return;
       try {
+        renderStateMessage("Loading state", "Reading the selected entity at the current recording position.");
         const query = new URLSearchParams({
           entity: entity.id,
           generation: String(item.generation),
@@ -333,8 +494,9 @@ function renderHierarchy() {
           limit: "32",
         });
         const data = await getJSON(`/api/v1/entity-state?${query}`);
-        $("entity-state").textContent = JSON.stringify(data.values, null, 2);
+        renderEntityState(data.values);
       } catch (error) {
+        renderStateMessage("State unavailable", error.message || String(error), "error");
         showError(error);
       }
     };
@@ -353,7 +515,7 @@ async function refreshTimeline() {
     state.frameClocks = [];
     state.frameIndex = new Map();
     state.rows = buildRows();
-    $("timeline-status").textContent = "0 records · 0 tracks";
+    $("timeline-status").textContent = "0 records / 0 tracks";
     renderTrackHeaders();
     drawTimeline();
     syncCursor();
@@ -433,7 +595,7 @@ async function refreshTimeline() {
     state.range = { in: full.min, out: full.max };
   }
   $("timeline-status").textContent =
-    `${(data.source_record_count ?? data.items.length).toLocaleString()} records · ${visibleRows().length} tracks${data.sampled ? " · overview" : ""}`;
+    `${(data.source_record_count ?? data.items.length).toLocaleString()} records / ${visibleRows().length} tracks${data.sampled ? " / overview" : ""}`;
   renderTrackHeaders();
   drawTimeline();
   syncCursor();
@@ -711,9 +873,9 @@ function drawRuler(width, a, ticks) {
   if (canvas.height !== RULER_H * ratio) canvas.height = RULER_H * ratio;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#202125";
+  ctx.fillStyle = "#1b2025";
   ctx.fillRect(0, 0, width, RULER_H);
-  ctx.strokeStyle = "#4a4c52";
+  ctx.strokeStyle = "#48515a";
   ctx.beginPath();
   ctx.moveTo(0, RULER_H - 0.5);
   ctx.lineTo(width, RULER_H - 0.5);
@@ -722,12 +884,12 @@ function drawRuler(width, a, ticks) {
   ctx.textBaseline = "top";
   ticks.values.forEach((value) => {
     const x = xFor(value, width, a);
-    ctx.strokeStyle = "#676a72";
+    ctx.strokeStyle = "#66717a";
     ctx.beginPath();
     ctx.moveTo(x + 0.5, RULER_H - 7);
     ctx.lineTo(x + 0.5, RULER_H);
     ctx.stroke();
-    ctx.fillStyle = "#b6bbc4";
+    ctx.fillStyle = "#b9c1c8";
     ctx.fillText(
       axisTickText(value, ticks.step),
       Math.min(width - 70, x + 4),
@@ -780,7 +942,7 @@ function drawTimeline() {
   if (canvas.height !== height * ratio) canvas.height = height * ratio;
   const ctx = canvas.getContext("2d");
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#18191c";
+  ctx.fillStyle = "#111519";
   ctx.fillRect(0, 0, width, height);
   if (state.range) {
     const left = xFor(state.range.in, width, a),
@@ -788,7 +950,7 @@ function drawTimeline() {
     ctx.fillStyle = "#60a5fa18";
     ctx.fillRect(left, 0, right - left, height);
   }
-  ctx.strokeStyle = "#2a2b2f";
+  ctx.strokeStyle = "#30373e";
   ctx.lineWidth = 1;
   ticks.values.forEach((value) => {
     const x = xFor(value, width, a);
@@ -799,7 +961,7 @@ function drawTimeline() {
   });
   rows.forEach((row, index) => {
     const y = index * ROW_H + ROW_H / 2;
-    ctx.strokeStyle = "#343434";
+    ctx.strokeStyle = "#293138";
     ctx.beginPath();
     ctx.moveTo(0, (index + 1) * ROW_H - 0.5);
     ctx.lineTo(width, (index + 1) * ROW_H - 0.5);
@@ -929,8 +1091,7 @@ async function updateCurrentValues() {
         position = data.values.find(
           (value) => value.channel === "robot.joint_position",
         )?.value;
-      if (state.selectedEntity)
-        $("entity-state").textContent = JSON.stringify(data.values, null, 2);
+      if (state.selectedEntity) renderEntityState(data.values);
       rows.forEach((row) => {
         const value =
           row.type === "observation" ? position?.[row.component] : null;
@@ -1205,10 +1366,11 @@ function syncCursor() {
 function updateSelectionReadouts() {
   $("selection-readout").textContent = state.range
     ? `${axisText(state.range.in, true)}–${axisText(state.range.out, true)}`
-    : "All";
+    : "Full recording";
+  $("selection-readout").dataset.tone = state.range ? "online" : "neutral";
   $("in-out-readout").textContent = state.range
-    ? `In ${axisText(state.range.in, true)} · Out ${axisText(state.range.out, true)}`
-    : "In — · Out —";
+    ? `${axisText(state.range.in, true)}  →  ${axisText(state.range.out, true)}`
+    : "Full recording";
   $("play-selection").disabled = !state.range;
 }
 function setRangeBoundary(boundary) {
@@ -1249,8 +1411,8 @@ async function showTimelinePoint(item, row) {
   state.selectedPoint = selected;
   drawTimeline();
   $("state-clock").textContent =
-    `${Number.isFinite(item.sim_time_s) ? `${item.sim_time_s.toFixed(3)} s` : "time —"} · Frame #${item.tick} · Record #${item.record_sequence}`;
-  $("entity-state").textContent = "Loading…";
+    `${Number.isFinite(item.sim_time_s) ? `${item.sim_time_s.toFixed(3)} s` : "time —"} / Frame ${item.tick} / Record ${item.record_sequence}`;
+  renderStateMessage("Loading sample", "Reading the selected timeline record.");
   const query = new URLSearchParams({
     stream: item.stream_id,
     sequence: String(item.record_sequence),
@@ -1262,19 +1424,19 @@ async function showTimelinePoint(item, row) {
     state.selectedPoint?.row_id !== selected.row_id
   )
     return;
-  $("entity-state").textContent = JSON.stringify(
+  renderEntityState([
     {
-      track: {
-        name: row.name,
-        path: row.path,
-        type: row.type,
-        unit: row.unit,
+      channel: row.name,
+      unit: row.unit,
+      value: {
+        track: {
+          path: row.path,
+          type: row.type,
+        },
+        record,
       },
-      record,
     },
-    null,
-    2,
-  );
+  ]);
 }
 function pointerDown(event) {
   const canvas = event.currentTarget,
@@ -1449,29 +1611,51 @@ function ensureCameraLayout(cameras) {
   root.querySelectorAll(".camera-tile").forEach((tile) => {
     if (!wanted.has(tile.dataset.camera)) tile.remove();
   });
-  root.querySelectorAll(".empty").forEach((item) => item.remove());
+  root.querySelectorAll(".empty, .empty-state").forEach((item) => item.remove());
   cameras.forEach(({ camera }) => {
     let tile = [...root.querySelectorAll(".camera-tile")].find(
       (candidate) => candidate.dataset.camera === camera,
     );
     if (!tile) {
-      tile = document.createElement("div");
+      tile = document.createElement("article");
       const canvas = document.createElement("canvas"),
-        tag = document.createElement("span");
+        header = document.createElement("header"),
+        name = document.createElement("strong"),
+        status = document.createElement("span"),
+        surface = document.createElement("div"),
+        footer = document.createElement("footer"),
+        resolution = document.createElement("span"),
+        frame = document.createElement("span");
       tile.className = "camera-tile";
       tile.dataset.camera = camera;
-      tag.textContent = camera;
-      tile.append(canvas, tag);
+      name.className = "camera-tile-name";
+      name.textContent = camera;
+      status.className = "camera-status badge neutral";
+      status.textContent = "Waiting";
+      surface.className = "camera-surface";
+      resolution.className = "camera-resolution";
+      resolution.textContent = "Resolution waiting";
+      frame.className = "camera-frame-meta";
+      frame.textContent = "Frame waiting";
+      header.append(name, status);
+      surface.append(canvas);
+      footer.append(resolution, frame);
+      tile.append(header, surface, footer);
     }
     root.append(tile);
   });
-  if (!cameras.length)
-    root.append(
-      Object.assign(document.createElement("div"), {
-        className: "empty",
-        textContent: "No RGB cameras selected.",
-      }),
-    );
+  if (!cameras.length) {
+    const message = document.createElement("div"),
+      title = document.createElement("strong"),
+      detail = document.createElement("span");
+    message.className = "empty-state";
+    title.textContent = state.cameras.length ? "No camera selected" : "No camera frames";
+    detail.textContent = state.cameras.length
+      ? "Choose one or more cameras from the selector above."
+      : "This recording does not contain an RGB camera stream.";
+    message.append(title, detail);
+    root.append(message);
+  }
   const count = Math.max(1, cameras.length),
     columns = count === 1 ? 1 : count <= 4 ? 2 : 3,
     rows = Math.max(1, Math.ceil(count / columns));
@@ -1582,9 +1766,18 @@ function presentCameraFrame(result) {
   const tile = [...$("camera-grid").querySelectorAll(".camera-tile")].find(
     (candidate) => candidate.dataset.camera === result.camera,
   );
-  if (!tile || !result.bitmap) return;
+  if (!tile) return;
+  const status = tile.querySelector(".camera-status"),
+    frame = tile.querySelector(".camera-frame-meta"),
+    resolution = tile.querySelector(".camera-resolution");
+  if (!result.bitmap) {
+    tile.dataset.loaded = "false";
+    status.className = "camera-status badge offline";
+    status.textContent = "Unavailable";
+    frame.textContent = result.error?.message || "Frame could not be decoded";
+    return;
+  }
   const canvas = tile.querySelector("canvas"),
-    tag = tile.querySelector("span"),
     bitmap = result.bitmap;
   if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) {
     canvas.width = bitmap.width;
@@ -1601,8 +1794,13 @@ function presentCameraFrame(result) {
   canvas.dataset.actualTick = String(result.tick);
   canvas.dataset.actualRecordSequence = String(result.record_sequence);
   tile.dataset.loaded = "true";
-  tag.title =
-    `generation ${result.generation}, tick ${result.tick}, record ${result.record_sequence}`;
+  status.className = "camera-status badge online";
+  status.textContent = "Ready";
+  resolution.textContent = `${bitmap.width} × ${bitmap.height}`;
+  frame.textContent = `G${result.generation} / Frame ${result.tick} / Record ${result.record_sequence}`;
+  frame.dataset.tooltip =
+    `Generation ${result.generation}, frame ${result.tick}, record ${result.record_sequence}`;
+  frame.removeAttribute("title");
   state.presentedFrames += 1;
   const root = $("camera-grid");
   root.dataset.presentedFrames = String(state.presentedFrames);
@@ -1677,10 +1875,11 @@ function pumpFramePrefetch() {
 function fitCameraCanvases() {
   document.querySelectorAll("#camera-grid .camera-tile canvas").forEach((canvas) => {
     const tile = canvas.closest(".camera-tile"),
+      surface = canvas.closest(".camera-surface"),
       sourceWidth = Number(canvas.dataset.sourceWidth),
       sourceHeight = Number(canvas.dataset.sourceHeight),
-      availableWidth = tile?.clientWidth || 0,
-      availableHeight = tile?.clientHeight || 0;
+      availableWidth = surface?.clientWidth || tile?.clientWidth || 0,
+      availableHeight = surface?.clientHeight || tile?.clientHeight || 0;
     if (!sourceWidth || !sourceHeight || !availableWidth || !availableHeight) return;
     const scale = Math.min(availableWidth / sourceWidth, availableHeight / sourceHeight);
     const width = Math.max(1, Math.floor(sourceWidth * scale));
@@ -1901,7 +2100,7 @@ function drawCurves() {
   if (canvas.width !== width * ratio) canvas.width = width * ratio;
   if (canvas.height !== height * ratio) canvas.height = height * ratio;
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#18191c";
+  ctx.fillStyle = "#111519";
   ctx.fillRect(0, 0, width, height);
   if (!data.length) {
     $("curve-legend").textContent =
@@ -1939,12 +2138,12 @@ function drawCurves() {
   ctx.lineWidth = 1;
   xTicks.values.forEach((value) => {
     const x = mapX(value);
-    ctx.strokeStyle = "#303238";
+    ctx.strokeStyle = "#30373e";
     ctx.beginPath();
     ctx.moveTo(x, margin.top);
     ctx.lineTo(x, height - margin.bottom);
     ctx.stroke();
-    ctx.fillStyle = "#a8adb6";
+    ctx.fillStyle = "#aeb7bf";
     ctx.textAlign = "center";
     ctx.textBaseline = "top";
     ctx.fillText(
@@ -1955,12 +2154,12 @@ function drawCurves() {
   });
   yTicks.forEach((value) => {
     const y = mapY(value);
-    ctx.strokeStyle = "#303238";
+    ctx.strokeStyle = "#30373e";
     ctx.beginPath();
     ctx.moveTo(margin.left, y);
     ctx.lineTo(width - margin.right, y);
     ctx.stroke();
-    ctx.fillStyle = "#a8adb6";
+    ctx.fillStyle = "#aeb7bf";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     ctx.fillText(Number(value).toPrecision(4), margin.left - 7, y);
@@ -2581,9 +2780,9 @@ function installSplitters() {
       id: "camera-curve-splitter",
       variable: "--camera-pane-height",
       fallback: 320,
-      bounds: () => [120, Math.max(120, $("viewport-stack").clientHeight - 159)],
+      bounds: () => [120, Math.max(120, $("viewport-stack").clientHeight - 167)],
       fromPointer: (event) =>
-        event.clientY - $("viewport-stack").getBoundingClientRect().top - 33,
+        event.clientY - $("viewport-stack").getBoundingClientRect().top - 41,
       keyDelta: (key, step) => (key === "ArrowDown" ? step : key === "ArrowUp" ? -step : 0),
     }),
     installSplitter({
@@ -2667,9 +2866,60 @@ function installMultiPickers() {
   });
 }
 
+function installTooltips() {
+  const tooltip = $("button-tooltip");
+  let active = null;
+  const candidate = (target) =>
+    target instanceof Element ? target.closest("[data-tooltip], [title]") : null;
+  const content = (target) => {
+    if (!target) return "";
+    if (!target.dataset.tooltip && target.hasAttribute("title")) {
+      target.dataset.tooltip = target.getAttribute("title") || "";
+      target.removeAttribute("title");
+    }
+    return target.dataset.tooltip || "";
+  };
+  const move = (x, y) => {
+    const margin = 8,
+      offset = 14,
+      width = tooltip.offsetWidth,
+      height = tooltip.offsetHeight,
+      left = Math.min(window.innerWidth - width - margin, x + offset),
+      top = Math.min(window.innerHeight - height - margin, y + offset);
+    tooltip.style.transform = `translate(${Math.max(margin, left)}px, ${Math.max(margin, top)}px)`;
+  };
+  const hide = () => {
+    active = null;
+    tooltip.hidden = true;
+    tooltip.textContent = "";
+  };
+  document.addEventListener("pointerover", (event) => {
+    const target = candidate(event.target),
+      text = content(target);
+    if (!target || !text) return;
+    active = target;
+    tooltip.textContent = text;
+    tooltip.hidden = false;
+    move(event.clientX, event.clientY);
+  });
+  document.addEventListener("pointermove", (event) => {
+    if (active) move(event.clientX, event.clientY);
+  });
+  document.addEventListener("pointerout", (event) => {
+    if (!active || (event.relatedTarget instanceof Node && active.contains(event.relatedTarget))) return;
+    if (candidate(event.target) === active) hide();
+  });
+  document.addEventListener("pointerdown", hide);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") hide();
+  });
+  window.addEventListener("blur", hide);
+}
+
 const refreshLayoutBounds = installSplitters();
 installTabs();
 installMultiPickers();
+installTooltips();
 installTimelineScrollSync();
 installTimelineZoomGestures();
 $("stream-filter").oninput = renderStreams;
@@ -2801,7 +3051,9 @@ window.onresize = () => {
 };
 new ResizeObserver(fitCameraCanvases).observe($("camera-grid"));
 boot().catch((error) => {
-  $("health").className = "health error";
+  $("health").className = "badge offline";
   $("health").textContent = "Open failed";
+  $("recording-summary").dataset.state = "error";
+  renderStateMessage("Recording unavailable", error.message || String(error), "error");
   showError(error);
 });

@@ -42,7 +42,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a10` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
+Viewer `0.1.0a11` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
 无仿真器的类型化解码都由该包提供。Viewer 把已经校验完成的公共 `FSRReader` 交给类型化
 解码器，因此读取相机或状态时不会再次扫描整份录制。图像 extra 可以读取 Recorder 默认的
 JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
@@ -64,6 +64,10 @@ python -m mypy src/fastsim_fsr_viewer
 ```bash
 fsr_viewer /absolute/path/to/run.fsr
 ```
+
+工作台与 FastSim Server Web 使用一致的视觉语言，录制摘要、数据流、实体、相机卡片、
+当前帧状态、曲线和停靠式时间线均采用结构化展示。该界面完全属于 Viewer，不会给
+FastSim 或 Record 增加任何前端依赖。
 
 该命令先完成全量完整性校验，再预处理持久化相机帧缓存，然后在空闲回环端口启动带会话
 令牌的本地服务，最后才自动打开 Web 界面。如果只想校验文件并输出完整性、结束状态、流、

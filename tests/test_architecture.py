@@ -170,3 +170,55 @@ def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> N
     assert "MIN_VISIBLE_TIMELINE_FRAMES = 100" in app
     assert "visibleTimelineRanges" in app
     assert 'query.set("generation"' in app
+
+
+def test_viewer_uses_the_shared_fastsim_workstation_visual_language() -> None:
+    root = Path(__file__).parents[1]
+    static = root / "src" / "fastsim_fsr_viewer" / "static"
+    page = (static / "index.html").read_text()
+    theme = (static / "studio.css").read_text()
+
+    for token in (
+        "--bg: #0f1215",
+        "--workbench: #15191d",
+        "--panel: #1b2025",
+        "--input: #111519",
+        "--canvas: #06080a",
+        "--border: #30373e",
+        "--border-strong: #48515a",
+        "--accent: #69a7df",
+    ):
+        assert token in theme
+    assert 'font-family: "Noto Sans CJK SC", "Segoe UI", Arial, sans-serif' in theme
+    assert 'class="product-mark"' in page
+    assert 'id="recording-summary" class="recording-summary"' in page
+    assert 'class="status-strip recording-metrics"' in page
+    assert page.count('class="recording-metric') >= 4
+    assert 'id="health" class="badge neutral"' in page
+    assert 'id="button-tooltip" class="button-tooltip"' in page
+
+
+def test_rich_camera_and_state_surfaces_preserve_safe_dynamic_dom_contracts() -> None:
+    root = Path(__file__).parents[1]
+    static = root / "src" / "fastsim_fsr_viewer" / "static"
+    page = (static / "index.html").read_text()
+    app = (static / "app.js").read_text()
+
+    assert 'id="camera-selection-summary"' in page
+    assert 'id="entity-state" class="entity-state"' in page
+    for contract in (
+        'tile.className = "camera-tile"',
+        'surface.className = "camera-surface"',
+        'name.className = "camera-tile-name"',
+        'frame.className = "camera-frame-meta"',
+        'status.className = "camera-status badge neutral"',
+        "stream.kind || typeFor(stream, 1)",
+        "frame.dataset.tooltip =",
+        'frame.removeAttribute("title")',
+        'function renderEntityState(values)',
+        'function stateValue(value, depth = 0)',
+        'function installTooltips()',
+    ):
+        assert contract in app
+    assert '$("entity-state").textContent = JSON.stringify' not in app
+    assert 'document.createElement("script")' not in app

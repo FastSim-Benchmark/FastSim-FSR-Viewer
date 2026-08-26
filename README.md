@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.1.0a10` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
+Viewer `0.1.0a11` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
 validation, the indexed reader, and simulator-free typed decoding. The Viewer gives
 the typed decoder its already validated public `FSRReader`, so camera and state reads
 do not scan the recording a second time. The image extra decodes the Recorder's
@@ -71,6 +71,11 @@ for `serve`):
 ```bash
 fsr_viewer /absolute/path/to/run.fsr
 ```
+
+The workbench uses the same visual language as FastSim Server Web: structured
+recording metrics, typed stream and entity surfaces, synchronized camera cards,
+rich current-frame state, curves, and a docked editor-style timeline. The layout is
+local to the Viewer and does not add a frontend dependency to FastSim or Record.
 
 The command performs full integrity validation first, prepares the persistent camera
 frame cache, starts a token-protected loopback service on an available port, and only

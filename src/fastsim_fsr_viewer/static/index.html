@@ -3,6 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="referrer" content="no-referrer" />
     <title>FastSim FSR Viewer</title>
     <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/assets/styles.css" />
@@ -12,14 +14,23 @@
   <body>
     <header class="topbar">
       <div class="brand">
-        <strong>FSR Viewer</strong>
-        <span id="file-name">Opening…</span>
-        <span id="file-size">—</span>
+        <span class="product-mark" aria-hidden="true">F</span>
+        <span class="product-name">
+          <span>FastSim Recording</span>
+          <strong>FSR Viewer</strong>
+        </span>
+        <span id="recording-summary" class="recording-summary" data-state="opening">
+          <span class="recording-summary-label">Recording</span>
+          <strong id="file-name">Opening…</strong>
+          <span id="file-size">—</span>
+        </span>
       </div>
       <div class="session">
-        <span id="health" class="health">Connecting</span>
-        <span id="cursor-readout">—</span>
-        <button id="exit" class="ghost" type="button">Close</button>
+        <span id="health" class="badge neutral">Opening</span>
+        <dl class="cursor-summary" aria-label="Current recording position">
+          <div><dt>Position</dt><dd id="cursor-readout">—</dd></div>
+        </dl>
+        <button id="exit" class="ghost" type="button" title="Close this Viewer session">Close</button>
       </div>
     </header>
 
@@ -31,10 +42,17 @@
         </div>
         <section id="rail-pane-streams" class="tab-pane rail-pane" role="tabpanel" aria-labelledby="rail-tab-streams">
           <div class="rail-tools">
-            <input id="stream-filter" type="search" placeholder="Filter data" aria-label="Filter recorded data" autocomplete="off" />
-            <button id="select-all" class="tiny" type="button">All</button>
-            <button id="select-none" class="tiny ghost" type="button">None</button>
-            <button class="tiny ghost help" type="button" title="Checked channels appear on Timeline and Curves. Hiding a channel never changes the FSR file.">?</button>
+            <div class="rail-tools-heading">
+              <div>
+                <strong>Recorded streams</strong>
+                <span id="stream-count">Discovering</span>
+              </div>
+              <div class="rail-tool-actions">
+                <button id="select-all" class="tiny" type="button" title="Show every recorded stream on the timeline and in curve selectors">All</button>
+                <button id="select-none" class="tiny ghost" type="button" title="Hide every stream from the workspace without changing the FSR file">None</button>
+              </div>
+            </div>
+            <input id="stream-filter" type="search" placeholder="Filter streams" aria-label="Filter recorded data" autocomplete="off" />
           </div>
           <div id="stream-list" class="stream-list"></div>
         </section>
@@ -57,12 +75,12 @@
       ></button>
 
       <section id="workbench" class="workbench">
-        <div class="status-strip" aria-label="Recording summary">
-          <span id="metric-integrity">—</span>
-          <span><strong id="metric-records">—</strong> records</span>
-          <span><strong id="metric-cameras">—</strong> cameras</span>
-          <span id="selection-readout">All</span>
-        </div>
+        <dl class="status-strip recording-metrics" aria-label="Recording summary">
+          <div class="recording-metric"><dt>Integrity</dt><dd id="metric-integrity" class="metric-empty">Checking</dd></div>
+          <div class="recording-metric"><dt>Records</dt><dd id="metric-records" class="metric-empty">Waiting</dd></div>
+          <div class="recording-metric"><dt>Cameras</dt><dd id="metric-cameras" class="metric-empty">Waiting</dd></div>
+          <div class="recording-metric recording-metric-selection"><dt>Selection</dt><dd id="selection-readout">Full recording</dd></div>
+        </dl>
 
         <div id="workspace-grid" class="workspace-grid">
           <div id="viewport-stack" class="viewport-stack" data-view-mode="cameras">
@@ -74,7 +92,10 @@
 
             <article id="camera-panel" class="panel view-pane" aria-label="Camera views">
               <div class="panel-tools">
-                <strong class="panel-title">Camera monitor</strong>
+                <div class="panel-identity">
+                  <strong class="panel-title">Camera monitor</strong>
+                  <span id="camera-selection-summary">Discovering recorded cameras</span>
+                </div>
                 <div class="camera-actions panel-actions">
                   <button id="camera-all" class="tiny" type="button">All</button>
                   <button id="camera-single" class="tiny ghost" type="button">Single</button>
@@ -85,7 +106,10 @@
                 </div>
               </div>
               <div id="camera-grid" class="camera-grid">
-                <div class="empty">No RGB cameras.</div>
+                <div class="empty-state">
+                  <strong>No camera frames</strong>
+                  <span>This recording has no RGB camera selected.</span>
+                </div>
               </div>
             </article>
 
@@ -104,7 +128,10 @@
 
             <article id="curve-panel" class="panel view-pane" aria-label="Numeric curves" hidden>
               <div class="panel-tools">
-                <strong class="panel-title">Curve editor</strong>
+                <div class="panel-identity">
+                  <strong class="panel-title">Curve editor</strong>
+                  <span>Recorded state and control values</span>
+                </div>
                 <div class="curve-actions panel-actions">
                   <details id="curve-picker" class="multi-picker">
                     <summary id="curve-picker-label">Curves</summary>
@@ -133,7 +160,10 @@
 
           <aside id="scene-panel" class="panel scene-panel" aria-label="Scene and state inspector">
             <section id="inspect-pane-scene" class="inspect-pane inspector-section" aria-labelledby="scene-heading">
-              <h2 id="scene-heading" class="inspector-heading">Scene</h2>
+              <div class="inspector-heading-row">
+                <h2 id="scene-heading" class="inspector-heading">Scene</h2>
+                <span id="entity-count" class="badge neutral">Discovering</span>
+              </div>
               <div id="hierarchy" class="hierarchy"></div>
             </section>
             <button
@@ -152,7 +182,12 @@
                 <h2 id="state-heading" class="inspector-heading">State</h2>
                 <span id="state-clock" class="state-clock">—</span>
               </div>
-              <pre id="entity-state">Select an entity.</pre>
+              <div id="entity-state" class="entity-state">
+                <div class="empty-state compact">
+                  <strong>No entity selected</strong>
+                  <span>Select a scene entity or timeline sample to inspect its recorded state.</span>
+                </div>
+              </div>
             </section>
           </aside>
         </div>
@@ -174,7 +209,7 @@
     <section id="timeline-dock" class="timeline-dock">
       <div class="transport">
         <div class="range-tools" aria-label="Range controls">
-          <span>Range</span>
+          <span class="transport-label">Range</span>
           <button id="set-in" class="tiny" type="button" title="Set In at the red playhead (I)">Set In</button>
           <button id="set-out" class="tiny" type="button" title="Set Out at the red playhead (O)">Set Out</button>
           <button id="select-range" class="tiny ghost" type="button" title="Select the complete recording">Full range</button>
@@ -206,7 +241,9 @@
       <div class="timeline-toolbar">
         <div class="timeline-summary">
           <strong>Timeline</strong>
-          <span id="timeline-status">Loading…</span>
+          <dl class="key-value-strip timeline-metrics" aria-label="Timeline summary">
+            <div><dt>Visible</dt><dd id="timeline-status">Loading…</dd></div>
+          </dl>
         </div>
         <div id="track-groups" aria-label="Track groups"></div>
         <div>
@@ -237,7 +274,9 @@
       </div>
 
       <div class="timeline-footer">
-        <span id="in-out-readout">In — · Out —</span>
+        <dl class="range-summary" aria-label="Selected timeline range">
+          <div><dt>In / Out</dt><dd id="in-out-readout">Full recording</dd></div>
+        </dl>
         <button id="export-open" class="tiny primary" type="button">Export</button>
       </div>
     </section>
@@ -245,7 +284,10 @@
     <dialog id="export-dialog" aria-labelledby="export-title">
       <form id="export-form" class="export-form" method="dialog">
         <header>
-          <h2 id="export-title">Export</h2>
+          <div class="dialog-title">
+            <span>Recording output</span>
+            <h2 id="export-title">Export selection</h2>
+          </div>
           <button id="export-close" class="ghost" type="button" aria-label="Close export dialog">×</button>
         </header>
 
@@ -291,6 +333,7 @@
     </dialog>
 
     <div id="toast" role="status" aria-live="polite"></div>
+    <div id="button-tooltip" class="button-tooltip" role="tooltip" hidden></div>
     <script type="module" src="/assets/app.js"></script>
   </body>
 </html>
