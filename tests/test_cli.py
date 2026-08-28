@@ -17,7 +17,7 @@ def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         main(["--version"])
     assert version_exit.value.code == 0
-    assert capsys.readouterr().out.strip() == "fsr_viewer 0.2.0a2"
+    assert capsys.readouterr().out.strip() == "fsr_viewer 0.2.0a3"
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
     assert help_exit.value.code == 0
@@ -33,6 +33,8 @@ def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["file"]["name"] == "run.fsr"
     assert payload["integrity"]["validated"] is True
+    assert payload["integrity"]["binary_version"] == [1, 2]
+    assert payload["integrity"]["integrity_profile"] == "structural-validation"
 
 
 def test_direct_fsr_argument_is_the_serve_shortcut(tmp_path: Path, monkeypatch) -> None:

@@ -181,7 +181,9 @@ def _inspect(parsed: argparse.Namespace) -> int:
     counts = result["counts"]
     print(f"{result['file']['name']}  {result['file']['size_bytes']} bytes")
     print(
-        f"integrity={integrity['primary_integrity']}  validated=true  "
+        f"integrity={integrity['primary_integrity']}  profile={integrity['integrity_profile']}  "
+        f"binary={'.'.join(str(part) for part in integrity['binary_version'])}  "
+        "validated=true  "
         f"command_replayable={str(integrity['command_replayable']).lower()}"
     )
     print(

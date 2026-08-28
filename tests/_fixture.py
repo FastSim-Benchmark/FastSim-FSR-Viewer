@@ -5,6 +5,7 @@ import math
 import struct
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 from fastsim_recording_format import FSRWriter, GapRecord
 from PIL import Image
@@ -28,6 +29,7 @@ def write_fixture(
     second_focal_override: float | None = None,
     rgb_encoding: str = "raw",
     rgb_defect: str | None = None,
+    integrity: Literal["structural", "fast", "strong"] | None = None,
 ) -> Path:
     if rgb_encoding not in {"raw", "jpeg", "png"}:
         raise ValueError("rgb_encoding must be 'raw', 'jpeg', or 'png'")
@@ -42,7 +44,7 @@ def write_fixture(
     focal_a = focal_from_horizontal_fov(320, 70.0)
     focal_b = focal_from_horizontal_fov(320, 65.0) if second_focal_override is None else second_focal_override
     with path.open("w+b") as port:
-        writer = FSRWriter(port)
+        writer = FSRWriter(port) if integrity is None else FSRWriter(port, integrity=integrity)
         writer.write_manifest(
             {
                 "schema": "fastsim-run-manifest/1",

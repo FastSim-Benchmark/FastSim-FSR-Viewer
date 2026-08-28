@@ -42,10 +42,11 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a2` 精确依赖 `fastsim-recording-format[images]==0.2.2`。容器校验、索引读取和
-无仿真器的类型化解码都由该包提供。Viewer 把已经校验完成的公共 `FSRReader` 交给类型化
-解码器，因此读取相机或状态时不会再次扫描整份录制。图像 extra 可以读取 Recorder 默认的
-JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
+Viewer `0.2.0a3` 精确依赖 `fastsim-recording-format[images]==0.3.0`。它可以读取当前的
+binary 1.2 structural，以及此前的 binary 1.1 fast 和 binary 1.0 strong 文件。容器的分档校验、
+索引读取和无仿真器类型化解码都由格式包提供。Viewer 把同一个公共 `FSRReader` 交给类型化
+解码器，因此读取相机或状态时不会再构建和校验第二份索引。图像 extra 可以读取 Recorder
+默认的 JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
 控制插件或任何仿真后端。
 
 标准机器人训练数据导出是可选功能，并且不进入 Viewer 的播放热路径：
@@ -79,9 +80,9 @@ fsr_viewer /absolute/path/to/run.fsr
 当前帧状态、曲线和停靠式时间线均采用结构化展示。该界面完全属于 Viewer，不会给
 FastSim 或 Record 增加任何前端依赖。
 
-该命令先完成全量完整性校验，再预处理持久化相机帧缓存，然后在空闲回环端口启动带会话
-令牌的本地服务，最后才自动打开 Web 界面。如果只想校验文件并输出完整性、结束状态、流、
-Gap 和 Manifest 摘要，而不打开浏览器：
+该命令先按照录制文件声明的完整性档位完成校验，再预处理持久化相机帧缓存，然后在空闲
+回环端口启动带会话令牌的本地服务，最后才自动打开 Web 界面。如果只想校验文件并输出
+校验档位、结束状态、流、Gap 和 Manifest 摘要，而不打开浏览器：
 
 ```bash
 fsr_viewer inspect ./records/run.fsr
@@ -271,9 +272,16 @@ Web 前端和读取服务是两个独立层。所有数据接口都要求在 `X-
 
 ## 完整性、安全与资源使用
 
-打开文件时，会先完成 FSR 结构与摘要验证，之后才会暴露任何记录。读取器使用
-`fastsim-recording-format` 提供的文件、元数据、payload、索引、footer、帧数、流数、
-schema 数、JSON 节点数和嵌套深度限制。
+打开文件时，会先按照 footer 中声明的档位验证 FSR，之后才会暴露任何记录。`inspect` 通过
+`integrity.integrity_profile` 返回实际档位。读取器使用 `fastsim-recording-format` 提供的
+文件、元数据、payload、索引、footer、帧数、流数、schema 数、JSON 节点数和嵌套深度限制。
+
+- `structural-validation`（binary 1.2，Recorder 默认）验证帧结构、规范化元数据、offset、
+  length、顺序、计数、index/footer 一致性、index SHA-256 和截断；它不会声称已经验证 payload
+  或整文件防篡改。
+- `fast-frame-sha256`（binary 1.1）保留 frame/file 摘要校验。
+- `strong-sha256-inventory`（binary 1.0）保留元数据、payload、stream inventory 和完整内容
+  摘要校验。
 
 - 输入必须是使用 no-follow 方式打开的普通文件。
 - 文件内文本只会以文本显示，不会被 import、求值、执行、解压为路径或作为 URI 请求。
@@ -285,14 +293,17 @@ schema 数、JSON 节点数和嵌套深度限制。
 - 即使指定 `--force`，也禁止通过原路径、软链接或硬链接把导出结果覆盖到输入 FSR。
 - MP4 导出持续排空编码器诊断输出；编码超时会强制回收进程，并且不会发布半成品。
 
-首次打开需要执行一次 O(文件大小) 的完整性验证，这是有意保留的安全边界；它不会把媒体
-payload 全部载入内存。Viewer 会把已经完成校验的公共 `FSRReader` 直接交给类型化解码器；
-索引读取和类型化读取共用同一个读取器并串行访问，不读取私有字段，也不再构造第二份校验
-索引。预处理 PNG 是隔离、可重建的派生数据，永远不能替代 FSR 校验。
+首次校验成本取决于录制档位。Structural 打开时会跳过 payload，只验证元数据和索引；fast
+和 strong 会执行各自声明的摘要工作。标准 `serve` 流程随后会懒计算一次整文件 SHA-256，
+用于命名持久化缓存命名空间；这个缓存标识不会被表述为 structural payload 完整性证明。
+Viewer 会把已经按档位校验的公共 `FSRReader` 直接交给类型化解码器；索引读取和类型化读取
+共用同一个读取器并串行访问，不读取私有字段，也不再构造第二份索引。预处理 PNG 是隔离、
+可重建的派生数据，永远不能替代 FSR 校验。
 
 ## 当前发布状态
 
-当前源码与合成安全/格式纵切已经覆盖 CLI inspect、索引时间线、Gap、类型化相机/数值/
+Viewer `0.2.0a3` 新增 binary 1.2 structural 录制，同时保留 binary 1.0/1.1 读取。当前源码与
+合成安全/格式纵切已经覆盖 CLI inspect、索引时间线、Gap、类型化相机/数值/
 控制/生命周期读取、动态标定、本地受保护服务、独立前端、Linux 文件关联和
 JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分别针对普通相机录制
 和仅含 Gap 的录制执行纵切测试。

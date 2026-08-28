@@ -87,11 +87,14 @@ def _leased_iterator(
 
 
 class FSRDocument:
-    """Own one pinned input and one completely validated public FSR index.
+    """Own one pinned input and one profile-validated public FSR index.
 
-    The format reader is created eagerly because no data is exposed before complete
-    container validation. The typed format facade borrows that exact reader, so payload decoding
-    cannot trigger a second whole-file validation or observe a replaced pathname.
+    The format reader is created eagerly because no data is exposed before the
+    selected FSR profile validates. The typed format facade borrows that exact
+    reader, so payload decoding cannot build a second index or observe a replaced
+    pathname. Structural recordings validate their container and index without
+    claiming payload tamper evidence; their whole-file SHA-256 remains an explicit,
+    lazy operation.
     """
 
     def __init__(
@@ -143,7 +146,9 @@ class FSRDocument:
         except FSRError as error:
             if index_port is not None:
                 index_port.close()
-            raise ViewerInputError("FSR failed complete format and integrity validation") from error
+            raise ViewerInputError(
+                "FSR failed format, structure, or selected digest-profile validation"
+            ) from error
         except BaseException:
             if index_port is not None:
                 index_port.close()
@@ -165,7 +170,7 @@ class FSRDocument:
 
     @property
     def file_sha256(self) -> str:
-        """Digest of the exact bytes covered by the completed FSR validation."""
+        """Lazily compute and cache the digest of the exact pinned FSR bytes."""
 
         with self._index_lock:
             return self._reader.file_sha256
@@ -219,7 +224,9 @@ class FSRDocument:
             "integrity": {
                 "validated": True,
                 "format": footer.format,
+                "binary_version": list(footer.binary_version),
                 "canonical_profile": footer.canonical_profile,
+                "integrity_profile": footer.integrity_profile,
                 "primary_integrity": footer.primary_integrity,
                 "command_replayable": footer.command_replayable,
                 "content_sha256": footer.content_sha256,

@@ -28,7 +28,8 @@ def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency(
 
 def test_runtime_dependency_is_exactly_the_simulator_free_recording_format() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.2.2"]
+    assert pyproject["project"]["version"] == "0.2.0a3"
+    assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.0"]
 
 
 def test_public_console_script_and_compatibility_aliases_share_one_entrypoint() -> None:

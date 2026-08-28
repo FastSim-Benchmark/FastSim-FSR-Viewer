@@ -46,12 +46,13 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a2` pins `fastsim-recording-format[images]==0.2.2`. That package owns container
-validation, the indexed reader, and simulator-free typed decoding. The Viewer gives
-the typed decoder its already validated public `FSRReader`, so camera and state reads
-do not scan the recording a second time. The image extra decodes the Recorder's
-default JPEG and optional PNG frames while preserving legacy raw RGB24 support.
-Installing the Viewer does not install
+Viewer `0.2.0a3` pins `fastsim-recording-format[images]==0.3.0`. It reads the current
+binary 1.2 structural profile and the earlier binary 1.1 fast and binary 1.0 strong
+profiles. The format package owns profile-aware container validation, the indexed
+reader, and simulator-free typed decoding. The Viewer gives the typed decoder that
+same public `FSRReader`, so camera and state reads do not build or validate a second
+index. The image extra decodes the Recorder's default JPEG and optional PNG frames
+while preserving legacy raw RGB24 support. Installing the Viewer does not install
 FastSim Core, a control plugin, or a simulator backend.
 
 Standard robot-learning exports are optional and remain outside the Viewer hot path:
@@ -87,10 +88,11 @@ recording metrics, typed stream and entity surfaces, synchronized camera cards,
 rich current-frame state, curves, and a docked editor-style timeline. The layout is
 local to the Viewer and does not add a frontend dependency to FastSim or Record.
 
-The command performs full integrity validation first, prepares the persistent camera
-frame cache, starts a token-protected loopback service on an available port, and only
-then opens the local Web application. To validate a recording and print its integrity,
-completion, stream, gap, and manifest summary without opening a browser:
+The command first validates the recording under its declared integrity profile,
+prepares the persistent camera-frame cache, starts a token-protected loopback service
+on an available port, and only then opens the local Web application. To validate a
+recording and print its validation profile, completion, stream, gap, and manifest
+summary without opening a browser:
 
 ```bash
 fsr_viewer inspect ./records/run.fsr
@@ -296,10 +298,19 @@ bodies, cross-origin access, and path-based API routing.
 
 ## Integrity, safety, and resource use
 
-Opening a file completes the FSR container's structural and digest validation before
-any record is exposed. The reader enforces file, metadata, payload, index, footer,
-frame, stream, schema, node, and nesting limits supplied by
+Opening a file validates the FSR container under the profile declared in its footer
+before any record is exposed. `inspect` reports that profile as
+`integrity.integrity_profile`. The reader enforces file, metadata, payload, index,
+footer, frame, stream, schema, node, and nesting limits supplied by
 `fastsim-recording-format`.
+
+- `structural-validation` (binary 1.2, the Recorder default) verifies framing,
+  canonical metadata, offsets, lengths, ordering, counts, index/footer consistency,
+  index SHA-256, and truncation. It deliberately does not claim payload or whole-file
+  tamper evidence.
+- `fast-frame-sha256` (binary 1.1) retains frame/file digest validation.
+- `strong-sha256-inventory` (binary 1.0) retains metadata, payload, stream-inventory,
+  and whole-content digest validation.
 
 - Input must be a regular file opened with no-follow semantics.
 - Embedded text is displayed as text. It is never imported, evaluated, executed,
@@ -315,16 +326,21 @@ frame, stream, schema, node, and nesting limits supplied by
 - MP4 export continuously drains encoder diagnostics and forcibly reaps a timed-out
   encoder without publishing a partial file.
 
-Initial container validation is intentionally an O(file size) integrity operation.
-It does not load media payloads into memory. The Viewer gives the typed decoder the
-exact public `FSRReader` that already passed complete validation. Index and typed
+Initial validation cost follows the recording profile. Structural open seeks over
+payloads and validates metadata plus the index; fast and strong profiles perform
+their declared digest work. The standard `serve` flow then requests one lazy
+whole-file SHA-256 to name the persistent cache namespace. That cache identity is not
+reported as structural payload-integrity proof. The Viewer gives the typed decoder
+the exact public `FSRReader` that already passed profile validation. Index and typed
 reads are serialized on that shared reader; there is no private-field access and no
-second validated index. Prepared PNGs are isolated, rebuildable derivatives and are
-never accepted as a replacement for FSR validation.
+second index. Prepared PNGs are isolated, rebuildable derivatives and are never
+accepted as a replacement for FSR validation.
 
 ## Current release status
 
-The source implementation and synthetic security/format vertical cover CLI inspect,
+Viewer `0.2.0a3` adds binary 1.2 structural recordings while
+retaining binary 1.0/1.1 reads. The source implementation and synthetic
+security/format vertical cover CLI inspect,
 indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera
 calibration, the protected loopback service, the independent frontend, Linux file
 association, and JSONL/CSV/PNG/MP4 export. The packaged JavaScript is also executed in

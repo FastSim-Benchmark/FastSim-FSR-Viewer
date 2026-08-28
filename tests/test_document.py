@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from fastsim_recording_format import FSRCodecError, FSRReader, FSRTypedReader
@@ -35,6 +36,9 @@ def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
     with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
         summary = document.inspect()
         assert summary["integrity"]["validated"] is True
+        assert summary["integrity"]["binary_version"] == [1, 2]
+        assert summary["integrity"]["integrity_profile"] == "structural-validation"
+        assert summary["integrity"]["content_sha256"] is None
         assert summary["integrity"]["primary_integrity"] == "degraded"
         assert summary["integrity"]["command_replayable"] is True
         assert summary["counts"]["gaps"] == 1
@@ -48,6 +52,44 @@ def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
         assert streams["control.applied"]["payload_codec"] == "fastsim-applied-control-frame-json-v1"
         assert streams["control.results"]["kind"] == "control.results"
         assert document._typed_reader is None  # noqa: SLF001 - proves the lazy boundary
+
+
+@pytest.mark.parametrize(
+    ("integrity", "binary_version", "profile", "has_content_digest"),
+    (
+        ("fast", [1, 1], "fast-frame-sha256", False),
+        ("strong", [1, 0], "strong-sha256-inventory", True),
+    ),
+)
+def test_legacy_digest_profiles_remain_readable(
+    tmp_path: Path,
+    integrity: Literal["fast", "strong"],
+    binary_version: list[int],
+    profile: str,
+    has_content_digest: bool,
+) -> None:
+    source = write_fixture(tmp_path / f"{integrity}.fsr", integrity=integrity)
+    with FSRDocument.open(source) as document:
+        summary = document.inspect()
+        frame, metadata = document.camera_frame("overview", generation=1, tick=2, mode="exact")
+
+    assert summary["integrity"]["binary_version"] == binary_version
+    assert summary["integrity"]["integrity_profile"] == profile
+    assert isinstance(summary["integrity"]["content_sha256"], str) is has_content_digest
+    assert frame.startswith(b"\x89PNG")
+    assert metadata["tick"] == 2
+
+
+def test_structural_recording_keeps_explicit_whole_file_identity_available(tmp_path: Path) -> None:
+    source = write_fixture(tmp_path / "structural.fsr")
+    with FSRDocument.open(source) as document:
+        assert document.inspect()["integrity"]["content_sha256"] is None
+        first = document.file_sha256
+        second = document.file_sha256
+
+    assert first == second
+    assert len(first) == 64
+    assert first == first.lower()
 
 
 def test_manifest_accessor_does_not_scan_stream_summaries(tmp_path: Path, monkeypatch) -> None:
@@ -375,7 +417,7 @@ def test_corruption_symlink_and_use_after_close_fail_closed(tmp_path: Path) -> N
     payload = bytearray(source.read_bytes())
     payload[-80] ^= 1
     corrupt.write_bytes(payload)
-    with pytest.raises(ViewerInputError, match="integrity"):
+    with pytest.raises(ViewerInputError, match="format, structure, or selected digest-profile"):
         FSRDocument.open(corrupt)
     document = FSRDocument.open(source)
     document.close()
