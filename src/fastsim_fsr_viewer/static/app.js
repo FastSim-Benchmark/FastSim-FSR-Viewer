@@ -1,6 +1,7 @@
 "use strict";
 import { api, getJSON, token } from "/assets/api.js";
 import { createExportJob, waitForExportJob } from "/assets/export-jobs.js";
+import { GeometryWorkspace } from "/assets/geometry.js";
 const $ = (id) => document.getElementById(id);
 const COLORS = [
   "#59d6b0",
@@ -117,22 +118,33 @@ const state = {
     "Other",
   ]),
   exportKind: "recording",
+  geometry: null,
 };
+
+const geometryWorkspace = new GeometryWorkspace({
+  available: $("geometry-available"),
+  canvas: $("geometry-canvas"),
+  status: $("geometry-status"),
+  unavailable: $("geometry-unavailable"),
+});
 
 async function boot() {
   if (!token) throw new Error("Viewer session token is missing from the URL.");
-  const [health, inspect, streams, cameras, workspace, exportFormats] = await Promise.all([
+  const [health, inspect, streams, cameras, workspace, exportFormats, geometry] = await Promise.all([
     getJSON("/api/v1/health"),
     getJSON("/api/v1/inspect?gap_limit=20"),
     getJSON("/api/v1/streams"),
     getJSON("/api/v1/cameras"),
     getJSON("/api/v1/workspace"),
     getJSON("/api/v1/export-formats"),
+    getJSON("/api/v1/geometry"),
   ]);
   state.streams = streams.streams;
   state.cameras = cameras.cameras;
   state.workspace = workspace;
   state.trainingFormats = exportFormats.training || [];
+  state.geometry = geometry;
+  geometryWorkspace.configure(geometry);
   state.streams.forEach((stream) => state.selected.add(stream.stream_id));
   state.cameras.forEach((camera) => state.visibleCameras.add(camera.camera));
   $("health").className = "badge online";
@@ -1299,6 +1311,7 @@ function setCursor(value) {
   } else drawTimelineCursor();
   drawCurves();
   scheduleCurrentValues();
+  if (state.viewMode === "geometry") updateGeometryAtCursor().catch(showError);
   const immediate = requestFrames(),
     expanded = ensureCameraClocksAround(nearestItem())
       .then(requestFrames)
@@ -2770,25 +2783,36 @@ function installTabs() {
   });
 }
 function setViewMode(mode) {
-  if (!["cameras", "curves", "both"].includes(mode)) return;
+  if (!["cameras", "curves", "geometry", "both"].includes(mode)) return;
   state.viewMode = mode;
   $("viewport-stack").dataset.viewMode = mode;
-  $("camera-panel").hidden = mode === "curves";
-  $("curve-panel").hidden = mode === "cameras";
+  $("camera-panel").hidden = !["cameras", "both"].includes(mode);
+  $("curve-panel").hidden = !["curves", "both"].includes(mode);
+  $("geometry-panel").hidden = mode !== "geometry";
   $("camera-curve-splitter").hidden = mode !== "both";
-  ["cameras", "curves", "both"].forEach((candidate) => {
+  ["cameras", "curves", "geometry", "both"].forEach((candidate) => {
     const button = $(`view-mode-${candidate}`),
       selected = candidate === mode;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-pressed", String(selected));
   });
   if (mode !== "cameras" && !state.curveData.length)
-    refreshCurves().catch(showError);
+    if (["curves", "both"].includes(mode)) refreshCurves().catch(showError);
+  if (mode === "geometry")
+    geometryWorkspace.activate().then(updateGeometryAtCursor).catch(showError);
   requestAnimationFrame(() => {
     refreshLayoutBounds();
     fitCameraCanvases();
     drawCurves();
+    geometryWorkspace.resize();
   });
+}
+
+async function updateGeometryAtCursor() {
+  if (state.viewMode !== "geometry" || !state.geometry?.available) return;
+  const item = nearestItem();
+  if (!item) return;
+  await geometryWorkspace.update(item.generation, item.tick);
 }
 function frameStep(delta) {
   const values = playbackValues(),
@@ -3098,7 +3122,9 @@ $("camera-all").onclick = () => {
 };
 $("view-mode-cameras").onclick = () => setViewMode("cameras");
 $("view-mode-curves").onclick = () => setViewMode("curves");
+$("view-mode-geometry").onclick = () => setViewMode("geometry");
 $("view-mode-both").onclick = () => setViewMode("both");
+$("geometry-fit").onclick = () => geometryWorkspace.fit();
 $("camera-single").onclick = () => {
   state.visibleCameras = new Set(
     state.cameras[0] ? [state.cameras[0].camera] : [],
@@ -3206,8 +3232,10 @@ window.onresize = () => {
   renderTrackHeaders();
   drawCurves();
   fitCameraCanvases();
+  geometryWorkspace.resize();
 };
 new ResizeObserver(fitCameraCanvases).observe($("camera-grid"));
+new ResizeObserver(() => geometryWorkspace.resize()).observe($("geometry-panel"));
 boot().catch((error) => {
   $("health").className = "badge offline";
   $("health").textContent = "Open failed";

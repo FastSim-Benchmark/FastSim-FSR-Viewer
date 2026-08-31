@@ -1,13 +1,23 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import struct
+import zlib
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
-from fastsim_recording_format import FSRWriter, GapRecord
+from fastsim_recording_format import (
+    RENDER_STATE_PAYLOAD_CODEC,
+    FSRGeometryTransform,
+    FSRGeometryTransformSnapshot,
+    FSRRenderStateFrame,
+    FSRWriter,
+    GapRecord,
+    encode_render_state_payload,
+)
 from PIL import Image
 
 DIGEST_A = "a" * 64
@@ -30,6 +40,7 @@ def write_fixture(
     rgb_encoding: str = "raw",
     rgb_defect: str | None = None,
     integrity: Literal["structural", "fast", "strong"] | None = None,
+    geometry: bool = False,
 ) -> Path:
     if rgb_encoding not in {"raw", "jpeg", "png"}:
         raise ValueError("rgb_encoding must be 'raw', 'jpeg', or 'png'")
@@ -71,6 +82,19 @@ def write_fixture(
         }
         for schema_id, schema in schemas.items():
             writer.define_schema(schema_id, {"schema": schema})
+        if geometry:
+            writer.define_schema(
+                "fastsim-render-state-frame/1",
+                {"schema": "fastsim-render-state-frame/1"},
+            )
+            writer.define_stream(
+                "render.state",
+                "fastsim-render-state-frame/1",
+                required=False,
+                media_type="application/octet-stream",
+                payload_codec=RENDER_STATE_PAYLOAD_CODEC,
+                attributes={"kind": "render.state"},
+            )
         define_json(writer, "control.authored", "fastsim-control/1", "control.authored", required=True)
         define_json(
             writer,
@@ -135,6 +159,117 @@ def write_fixture(
             [4],
             DIGEST_A,
         )
+        if geometry:
+            geometry_raw = struct.pack("<9f3I", 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0, 1, 2)
+            resource_sha = hashlib.sha256(geometry_raw).hexdigest()
+            resource_asset = f"scene.geometry.resource.{resource_sha}.part.0"
+            writer.write_asset(
+                resource_asset,
+                media_type="application/vnd.fastsim.geometry-resource",
+                payload_codec="fastsim-scene-geometry-zlib-v1",
+                attributes={
+                    "chunk_index": 0,
+                    "geometry_id": "geometry.triangle",
+                    "raw_length": len(geometry_raw),
+                    "raw_offset": 0,
+                    "resource_sha256": resource_sha,
+                },
+                payload=zlib.compress(geometry_raw, level=1),
+            )
+            geometry_index = {
+                "catalog": {
+                    "catalog_revision": 1,
+                    "content_sha256": "c" * 64,
+                    "generation": 1,
+                    "geometry_revision": 1,
+                    "plan_digest": "1" * 64,
+                    "run_id": "viewer-fixture",
+                    "world_revision": 1,
+                },
+                "entries": [
+                    {
+                        "entity_id": "objects.box",
+                        "geometry_id": "geometry.box",
+                        "initial_world_pose": {
+                            "frame_id": "world",
+                            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                            "xyz_m": [0.0, 0.0, 0.5],
+                        },
+                        "inline": {"representation": "box", "size_xyz_m": [1.0, 1.0, 1.0]},
+                        "link_id": None,
+                        "local_pose": {
+                            "frame_id": "world",
+                            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                            "xyz_m": [0.0, 0.0, 0.0],
+                        },
+                        "motion_class": "static",
+                        "purpose": "visual",
+                        "representation": "box",
+                        "resource": None,
+                        "scale_xyz": [1.0, 1.0, 1.0],
+                    },
+                    {
+                        "entity_id": "objects.triangle",
+                        "geometry_id": "geometry.triangle",
+                        "initial_world_pose": {
+                            "frame_id": "world",
+                            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                            "xyz_m": [1.5, 0.0, 0.0],
+                        },
+                        "inline": None,
+                        "link_id": None,
+                        "local_pose": {
+                            "frame_id": "world",
+                            "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                            "xyz_m": [0.0, 0.0, 0.0],
+                        },
+                        "motion_class": "static",
+                        "purpose": "visual",
+                        "representation": "triangle_mesh",
+                        "resource": {
+                            "axis_convention": {
+                                "forward_axis": "+x",
+                                "handedness": "right_handed",
+                                "up_axis": "+z",
+                            },
+                            "byte_size": len(geometry_raw),
+                            "chunks": [{"asset_id": resource_asset, "raw_length": len(geometry_raw), "raw_offset": 0}],
+                            "content_profile": "fastsim.mesh.raw-le/1",
+                            "schema": {
+                                "index_dtype": "uint32",
+                                "index_shape": [1, 3],
+                                "vertex_dtype": "float32",
+                                "vertex_shape": [3, 3],
+                            },
+                            "sha256": resource_sha,
+                            "units": "m",
+                        },
+                        "scale_xyz": [1.0, 1.0, 1.0],
+                    },
+                ],
+                "initial_transform": {
+                    "generation": 1,
+                    "sequence": 1,
+                    "sim_tick": 0,
+                    "sim_time_s": 0.0,
+                    "transform_revision": 1,
+                    "world_frame_id": "world",
+                },
+                "schema": "fastsim-scene-geometry/1",
+                "selected_purpose": "visual",
+            }
+            writer.write_asset(
+                "scene.geometry.index",
+                media_type="application/vnd.fastsim.scene-geometry+json",
+                payload_codec="fastsim-scene-geometry-zlib-json-v1",
+                attributes={
+                    "entry_count": 2,
+                    "generation": 1,
+                    "purpose": "visual",
+                    "schema": "fastsim-scene-geometry/1",
+                },
+                payload=zlib.compress(encoded(geometry_index), level=1),
+            )
 
         sequence = 1
         sources: dict[str, int] = {}
@@ -223,6 +358,35 @@ def write_fixture(
             include_pose=not omit_second_pose,
         )
         write("plugin.events", 2, 2 / 60, encoded({"qualified_topic": "fixture.ready", "payload": {"ok": True}}))
+        if geometry:
+            write(
+                "render.state",
+                2,
+                2 / 60,
+                encode_render_state_payload(
+                    FSRRenderStateFrame(
+                        articulations=(),
+                        rigids=(),
+                        particle_fluids=(),
+                        geometry_transforms=FSRGeometryTransformSnapshot(
+                            run_id="viewer-fixture",
+                            generation=1,
+                            sim_tick=2,
+                            sim_time_s=2 / 60,
+                            sequence=2,
+                            world_frame_id="world.dynamic",
+                            transform_revision=2,
+                            transforms=(
+                                FSRGeometryTransform(
+                                    geometry_id="geometry.box",
+                                    position_m=(0.75, 0.0, 0.5),
+                                    orientation_xyzw=(0.0, 0.0, 0.0, 1.0),
+                                ),
+                            ),
+                        ),
+                    )
+                ),
+            )
         write("control.results", 3, 3 / 60, encoded({"schema_version": "fastsim-control-result/1", "chunk_id": "c1"}))
         write("run.lifecycle", 3, 3 / 60, encoded({"event_kind": "terminal_semantic_cut", "run_id": "viewer-fixture"}))
         writer.finalize(

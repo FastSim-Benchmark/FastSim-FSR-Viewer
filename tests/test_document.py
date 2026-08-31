@@ -54,6 +54,41 @@ def test_inspect_validates_without_typed_payload_decode(tmp_path: Path) -> None:
         assert document._typed_reader is None  # noqa: SLF001 - proves the lazy boundary
 
 
+def test_geometry_is_explicitly_absent_by_default(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "run.fsr")) as document:
+        summary = document.geometry_summary()
+        assert summary == {
+            "available": False,
+            "configuration_path": "plugins.record.config.streams.geometry.enabled",
+            "message": (
+                "This FSR does not contain 3D geometry. Enable "
+                "plugins.record.config.streams.geometry.enabled to record it."
+            ),
+            "schema": "fastsim-fsr-viewer-geometry-summary/1",
+        }
+        with pytest.raises(KeyError):
+            document.geometry_index()
+
+
+def test_geometry_index_resource_and_initial_frame_are_simulator_free(tmp_path: Path) -> None:
+    with FSRDocument.open(write_fixture(tmp_path / "geometry.fsr", geometry=True)) as document:
+        summary = document.geometry_summary()
+        assert summary["available"] is True
+        assert summary["entry_count"] == 2
+        index = document.geometry_index()
+        assert index["schema"] == "fastsim-scene-geometry/1"
+        triangle = next(item for item in index["entries"] if item["geometry_id"] == "geometry.triangle")
+        asset_id = triangle["resource"]["chunks"][0]["asset_id"]
+        payload, attributes = document.geometry_asset(asset_id)
+        assert len(payload) == attributes["raw_length"] == triangle["resource"]["byte_size"]
+        frame = document.geometry_frame(generation=1, tick=2)
+        poses = {item["geometry_id"]: item for item in frame["transforms"]}
+        assert poses["geometry.box"]["position_m"] == [0.75, 0.0, 0.5]
+        assert poses["geometry.triangle"]["position_m"] == [1.5, 0.0, 0.0]
+        assert frame["transform_revision"] == 2
+        assert frame["world_frame_id"] == "world.dynamic"
+
+
 @pytest.mark.parametrize(
     ("integrity", "binary_version", "profile", "has_content_digest"),
     (

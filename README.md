@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a3` pins `fastsim-recording-format[images]==0.3.0`. It reads the current
+Viewer `0.2.0a4` pins `fastsim-recording-format[images]==0.3.2`. It reads the current
 binary 1.2 structural profile and the earlier binary 1.1 fast and binary 1.0 strong
 profiles. The format package owns profile-aware container validation, the indexed
 reader, and simulator-free typed decoding. The Viewer gives the typed decoder that
@@ -54,6 +54,28 @@ same public `FSRReader`, so camera and state reads do not build or validate a se
 index. The image extra decodes the Recorder's default JPEG and optional PNG frames
 while preserving legacy raw RGB24 support. Installing the Viewer does not install
 FastSim Core, a control plugin, or a simulator backend.
+
+The 3D workspace is available only when geometry was explicitly recorded. Geometry
+capture is off by default; enable it in the Record plugin when the extra FSR size is
+useful:
+
+```yaml
+plugins:
+  record:
+    use: plugin://fastsim/record
+    config:
+      streams:
+        geometry:
+          enabled: true
+          rate_hz: 30
+```
+
+An FSR without that option remains fully valid. Selecting **3D** shows the exact
+configuration path instead of an empty or misleading scene. Geometry-enabled files
+store mesh and primitive data once, then record only dynamic and kinematic transforms
+at the configured rate; materials and simulator-private state are not duplicated into
+the 3D asset set. In the 3D workspace, drag to orbit, use right/middle drag to pan,
+scroll to zoom, use WASD/QE to move, and press `F` to frame the complete scene.
 
 Standard robot-learning exports are optional and remain outside the Viewer hot path:
 
@@ -338,7 +360,7 @@ accepted as a replacement for FSR validation.
 
 ## Current release status
 
-Viewer `0.2.0a3` adds binary 1.2 structural recordings while
+Viewer `0.2.0a4` adds optional embedded scene geometry and the interactive 3D workspace while
 retaining binary 1.0/1.1 reads. The source implementation and synthetic
 security/format vertical cover CLI inspect,
 indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera

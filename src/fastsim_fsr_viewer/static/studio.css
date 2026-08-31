@@ -769,6 +769,43 @@ input::placeholder {
   background: #111519;
 }
 
+.geometry-panel {
+  position: relative;
+  background: #0f1317;
+}
+
+.geometry-workspace {
+  width: 100%;
+  height: 100%;
+  grid-template-rows: 44px minmax(0, 1fr);
+}
+
+.geometry-workspace:not([hidden]) { display: grid; }
+
+#geometry-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: #101418;
+  cursor: grab;
+}
+
+#geometry-canvas:active { cursor: grabbing; }
+
+.geometry-empty {
+  width: 100%;
+  height: 100%;
+  place-items: center;
+  padding: 28px;
+  color: #aab4be;
+  font-size: 13px;
+  text-align: center;
+}
+
+.geometry-empty:not([hidden]) { display: grid; }
+
 .legend {
   min-height: 32px;
   gap: 14px;

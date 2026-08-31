@@ -28,8 +28,8 @@ def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency(
 
 def test_runtime_dependency_is_exactly_the_simulator_free_recording_format() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "0.2.0a3"
-    assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.0"]
+    assert pyproject["project"]["version"] == "0.2.0a4"
+    assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.2"]
 
 
 def test_public_console_script_and_compatibility_aliases_share_one_entrypoint() -> None:
@@ -76,17 +76,19 @@ def test_scene_and_state_are_simultaneously_visible_stacked_inspector_sections()
     assert 'activateTab($("inspect-tab-state"))' not in app
 
 
-def test_workspace_supports_camera_curve_and_combined_modes_with_real_multi_pickers() -> None:
+def test_workspace_supports_camera_curve_geometry_and_combined_modes_with_real_multi_pickers() -> None:
     root = Path(__file__).parents[1]
     page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
     app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
-    for mode in ("cameras", "curves", "both"):
+    for mode in ("cameras", "curves", "geometry", "both"):
         assert f'id="view-mode-{mode}"' in page
         assert f'setViewMode("{mode}")' in app
     assert '<details id="camera-picker"' in page
     assert '<details id="curve-picker"' in page
     assert 'id="camera-picker-options"' in page
     assert 'id="curve-picker-options"' in page
+    assert 'id="geometry-canvas"' in page
+    assert "plugins.record.config.streams.geometry.enabled" in page
 
 
 def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> None:

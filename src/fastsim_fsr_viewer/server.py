@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
 from pathlib import Path
 from typing import BinaryIO, cast
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from .document import FSRDocument
 from .errors import ViewerError, ViewerLimitError
@@ -37,6 +37,7 @@ _ASSETS = {
     "/assets/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/assets/api.js": ("api.js", "text/javascript; charset=utf-8"),
     "/assets/export-jobs.js": ("export-jobs.js", "text/javascript; charset=utf-8"),
+    "/assets/geometry.js": ("geometry.js", "text/javascript; charset=utf-8"),
     "/assets/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/assets/workbench.css": ("workbench.css", "text/css; charset=utf-8"),
     "/assets/studio.css": ("studio.css", "text/css; charset=utf-8"),
@@ -424,6 +425,35 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/cameras":
             self._json(HTTPStatus.OK, {"cameras": document.camera_summaries()})
             return
+        if path == "/api/v1/geometry":
+            self._json(HTTPStatus.OK, document.geometry_summary())
+            return
+        if path == "/api/v1/geometry/index":
+            self._json(HTTPStatus.OK, document.geometry_index())
+            return
+        if path == "/api/v1/geometry/frame":
+            self._json(
+                HTTPStatus.OK,
+                document.geometry_frame(
+                    generation=_integer(values, "generation", None, 0),
+                    tick=_integer(values, "tick", None, 0),
+                ),
+            )
+            return
+        if path.startswith("/api/v1/geometry/assets/"):
+            asset_id = unquote(path.removeprefix("/api/v1/geometry/assets/"))
+            payload, attributes = document.geometry_asset(asset_id)
+            self._bytes(
+                HTTPStatus.OK,
+                payload,
+                "application/vnd.fastsim.geometry-resource",
+                extra_headers={
+                    "X-FSR-Geometry-Asset": asset_id,
+                    "X-FSR-Raw-Length": str(attributes["raw_length"]),
+                },
+                cache="private, max-age=31536000, immutable",
+            )
+            return
         if path == "/api/v1/workspace":
             self._json(HTTPStatus.OK, document.workspace_metadata())
             return
@@ -556,12 +586,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     self.server.document.limits.max_export_bytes,
                     self.server.document.limits.max_http_response_bytes,
                 )
-                with self.server.jobs.completed_file(job_id) as (payload, size, content_type, filename):
+                with self.server.jobs.completed_file(job_id) as (export_port, size, content_type, filename):
                     if size > response_limit:
                         raise ViewerLimitError("export job exceeds the configured HTTP response limit")
                     self._stream(
                         HTTPStatus.OK,
-                        payload,
+                        export_port,
                         size,
                         content_type,
                         extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},

@@ -42,12 +42,31 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a3` 精确依赖 `fastsim-recording-format[images]==0.3.0`。它可以读取当前的
+Viewer `0.2.0a4` 精确依赖 `fastsim-recording-format[images]==0.3.2`。它可以读取当前的
 binary 1.2 structural，以及此前的 binary 1.1 fast 和 binary 1.0 strong 文件。容器的分档校验、
 索引读取和无仿真器类型化解码都由格式包提供。Viewer 把同一个公共 `FSRReader` 交给类型化
 解码器，因此读取相机或状态时不会再构建和校验第二份索引。图像 extra 可以读取 Recorder
 默认的 JPEG、可选 PNG，以及旧 FSR 的 raw RGB24。安装 Viewer 不会安装 FastSim Core、
 控制插件或任何仿真后端。
+
+只有显式录制几何信息后，3D 工作区才可用。几何录制默认关闭；需要时在 Record 插件中开启：
+
+```yaml
+plugins:
+  record:
+    use: plugin://fastsim/record
+    config:
+      streams:
+        geometry:
+          enabled: true
+          rate_hz: 30
+```
+
+未开启该选项的 FSR 仍然是完整有效的录制文件。此时点击 **3D**，界面会直接显示需要开启的
+配置路径，不会展示空白或伪造场景。开启后，网格与基础几何只保存一次，运行期仅按配置频率
+记录动态和运动学几何的 Transform；3D 几何资产集不会重复保存材质或仿真器私有状态。
+3D 工作区支持拖动旋转、右键或中键平移、滚轮缩放、WASD/QE 移动，以及按 `F`
+重新将完整场景置于视野中。
 
 标准机器人训练数据导出是可选功能，并且不进入 Viewer 的播放热路径：
 
@@ -302,7 +321,7 @@ Viewer 会把已经按档位校验的公共 `FSRReader` 直接交给类型化解
 
 ## 当前发布状态
 
-Viewer `0.2.0a3` 新增 binary 1.2 structural 录制，同时保留 binary 1.0/1.1 读取。当前源码与
+Viewer `0.2.0a4` 新增可选场景几何和交互式 3D 工作区，同时保留 binary 1.0/1.1 读取。当前源码与
 合成安全/格式纵切已经覆盖 CLI inspect、索引时间线、Gap、类型化相机/数值/
 控制/生命周期读取、动态标定、本地受保护服务、独立前端、Linux 文件关联和
 JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分别针对普通相机录制

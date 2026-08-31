@@ -5,11 +5,13 @@ from __future__ import annotations
 import base64
 import concurrent.futures
 import heapq
+import json
 import math
 import os
 import stat
 import struct
 import threading
+import zlib
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -23,6 +25,7 @@ from fastsim_recording_format import (
     DecodedRecord,
     FSRError,
     FSRReader,
+    FSRRenderStateFrame,
     FSRTypedReader,
     GapRecord,
     NumericFrame,
@@ -42,6 +45,14 @@ _P = ParamSpec("_P")
 _R = TypeVar("_R")
 _Owner = TypeVar("_Owner", bound="_OperationOwner")
 _MISSING = object()
+_GEOMETRY_INDEX_ASSET_ID = "scene.geometry.index"
+_GEOMETRY_INDEX_CODEC = "fastsim-scene-geometry-zlib-json-v1"
+_GEOMETRY_CHUNK_CODEC = "fastsim-scene-geometry-zlib-v1"
+_GEOMETRY_DECODE_LIMIT = 64 << 20
+_GEOMETRY_EMPTY_MESSAGE = (
+    "This FSR does not contain 3D geometry. Enable "
+    "plugins.record.config.streams.geometry.enabled to record it."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +123,8 @@ class FSRDocument:
         self._limits = limits
         self._input_identity = input_identity
         self._streams = reader.streams
+        self._assets = reader.assets
+        self._geometry_index_cache: dict[str, Any] | None = None
         self._typed_reader: FSRTypedReader | None = None
         self._frame_cache: PreparedFrameCache | None = None
         self._clock_domain_cache: dict[str, Any] | None = None
@@ -196,6 +209,137 @@ class FSRDocument:
             value = to_json_value(self._reader.manifest)
         if not isinstance(value, dict):
             raise ViewerInputError("FSR manifest is not a JSON object")
+        return value
+
+    @_leased
+    def geometry_summary(self) -> dict[str, Any]:
+        """Describe whether this FSR contains the optional scene-geometry asset set."""
+
+        self._require_open()
+        ref = self._assets.get(_GEOMETRY_INDEX_ASSET_ID)
+        if ref is None:
+            return {
+                "available": False,
+                "configuration_path": "plugins.record.config.streams.geometry.enabled",
+                "message": _GEOMETRY_EMPTY_MESSAGE,
+                "schema": "fastsim-fsr-viewer-geometry-summary/1",
+            }
+        index = self._geometry_index()
+        entries = index.get("entries")
+        return {
+            "available": True,
+            "configuration_path": "plugins.record.config.streams.geometry.enabled",
+            "entry_count": len(entries) if isinstance(entries, list) else 0,
+            "message": None,
+            "purpose": index.get("selected_purpose"),
+            "schema": "fastsim-fsr-viewer-geometry-summary/1",
+        }
+
+    @_leased
+    def geometry_index(self) -> dict[str, Any]:
+        """Return the decoded portable scene-geometry index without mesh bytes."""
+
+        self._require_open()
+        if _GEOMETRY_INDEX_ASSET_ID not in self._assets:
+            raise KeyError(_GEOMETRY_INDEX_ASSET_ID)
+        return cast(dict[str, Any], to_json_value(self._geometry_index()))
+
+    @_leased
+    def geometry_asset(self, asset_id: str) -> tuple[bytes, dict[str, Any]]:
+        """Return one bounded decompressed geometry-resource chunk."""
+
+        self._require_open()
+        if type(asset_id) is not str or not asset_id.startswith("scene.geometry.resource."):
+            raise KeyError(asset_id)
+        ref = self._assets.get(asset_id)
+        if ref is None or ref.payload_codec != _GEOMETRY_CHUNK_CODEC:
+            raise KeyError(asset_id)
+        with self._index_lock:
+            metadata, payload = self._reader.read_asset(asset_id)
+        raw = _bounded_zlib(payload, _GEOMETRY_DECODE_LIMIT, "scene geometry resource")
+        attributes = metadata.get("attributes")
+        if not isinstance(attributes, Mapping):
+            raise ViewerInputError("scene geometry resource attributes are invalid")
+        expected = attributes.get("raw_length")
+        if type(expected) is not int or expected != len(raw):
+            raise ViewerInputError("scene geometry resource decoded length differs from its index")
+        return raw, to_json_value(attributes)
+
+    @_leased
+    def geometry_frame(self, *, generation: int, tick: int) -> dict[str, Any]:
+        """Return initial poses with the nearest recorded dynamic transform overlay."""
+
+        self._require_open()
+        if _GEOMETRY_INDEX_ASSET_ID not in self._assets:
+            raise KeyError(_GEOMETRY_INDEX_ASSET_ID)
+        if type(generation) is not int or generation < 0 or type(tick) is not int or tick < 0:
+            raise ValueError("geometry frame generation and tick must be non-negative exact integers")
+        index = self._geometry_index()
+        transforms: dict[str, dict[str, Any]] = {}
+        entries = index.get("entries")
+        if isinstance(entries, list):
+            for entry in entries:
+                if not isinstance(entry, Mapping) or type(entry.get("geometry_id")) is not str:
+                    continue
+                pose = entry.get("initial_world_pose")
+                if isinstance(pose, Mapping):
+                    transforms[entry["geometry_id"]] = {
+                        "orientation_xyzw": to_json_value(pose.get("quat_xyzw")),
+                        "position_m": to_json_value(pose.get("xyz_m")),
+                    }
+        snapshot = None
+        if "render.state" in self._streams:
+            with self._index_lock:
+                ref = self._reader.seek(
+                    "render.state",
+                    generation=generation,
+                    tick=tick,
+                    mode="at_or_before",
+                )
+            if ref is not None:
+                decoded = self._decode_ref(ref).decoded
+                if isinstance(decoded, FSRRenderStateFrame):
+                    snapshot = decoded.geometry_transforms
+        if snapshot is not None:
+            for item in snapshot.transforms:
+                transforms[item.geometry_id] = {
+                    "orientation_xyzw": list(item.orientation_xyzw),
+                    "position_m": list(item.position_m),
+                }
+        return {
+            "generation": generation if snapshot is None else snapshot.generation,
+            "schema": "fastsim-fsr-viewer-geometry-frame/1",
+            "sim_tick": tick if snapshot is None else snapshot.sim_tick,
+            "sim_time_s": None if snapshot is None else snapshot.sim_time_s,
+            "transform_revision": None if snapshot is None else snapshot.transform_revision,
+            "transforms": [
+                {"geometry_id": geometry_id, **pose}
+                for geometry_id, pose in sorted(transforms.items())
+            ],
+            "world_frame_id": (
+                index.get("initial_transform", {}).get("world_frame_id")
+                if snapshot is None
+                else snapshot.world_frame_id
+            ),
+        }
+
+    def _geometry_index(self) -> dict[str, Any]:
+        cached = self._geometry_index_cache
+        if cached is not None:
+            return cached
+        ref = self._assets.get(_GEOMETRY_INDEX_ASSET_ID)
+        if ref is None or ref.payload_codec != _GEOMETRY_INDEX_CODEC:
+            raise ViewerInputError("FSR scene geometry index uses an unsupported codec")
+        with self._index_lock:
+            _, payload = self._reader.read_asset(_GEOMETRY_INDEX_ASSET_ID)
+        raw = _bounded_zlib(payload, _GEOMETRY_DECODE_LIMIT, "scene geometry index")
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ViewerInputError("FSR scene geometry index is invalid JSON") from error
+        if not isinstance(value, dict) or value.get("schema") != "fastsim-scene-geometry/1":
+            raise ViewerInputError("FSR scene geometry index schema is incompatible")
+        self._geometry_index_cache = value
         return value
 
     @_leased
@@ -1784,6 +1928,24 @@ def _past_query(ref: RecordRef, query: RangeQuery) -> bool:
         if query.end_sim_time_s is not None and ref.sim_time_s is not None and ref.sim_time_s > query.end_sim_time_s:
             return True
     return False
+
+
+def _bounded_zlib(payload: bytes, maximum: int, label: str) -> bytes:
+    if type(payload) is not bytes or not payload:
+        raise ViewerInputError(f"{label} payload is empty")
+    decoder = zlib.decompressobj()
+    try:
+        value = decoder.decompress(payload, maximum + 1)
+        if len(value) > maximum or decoder.unconsumed_tail:
+            raise ViewerLimitError(f"{label} exceeds the {maximum}-byte decoded limit")
+        value += decoder.flush(maximum + 1 - len(value))
+    except zlib.error as error:
+        raise ViewerInputError(f"{label} payload is not valid zlib data") from error
+    if len(value) > maximum:
+        raise ViewerLimitError(f"{label} exceeds the {maximum}-byte decoded limit")
+    if not decoder.eof or decoder.unused_data:
+        raise ViewerInputError(f"{label} payload is truncated or has trailing data")
+    return value
 
 
 def _evenly_sample_refs(refs: Sequence[RecordRef], maximum: int) -> list[RecordRef]:

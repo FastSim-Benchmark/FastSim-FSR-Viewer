@@ -86,6 +86,7 @@
             <div class="view-modes workspace-tabs" aria-label="Workspace view">
               <button id="view-mode-cameras" class="active" aria-pressed="true" type="button">Camera</button>
               <button id="view-mode-curves" aria-pressed="false" type="button">Curves</button>
+              <button id="view-mode-geometry" aria-pressed="false" type="button">3D</button>
               <button id="view-mode-both" aria-pressed="false" type="button">Both</button>
             </div>
 
@@ -142,6 +143,22 @@
               <canvas id="curve-canvas" height="180" aria-label="Numeric curves"></canvas>
               <div id="curve-tooltip" class="curve-tooltip" role="status" hidden></div>
               <div id="curve-legend" class="legend"></div>
+            </article>
+
+            <article id="geometry-panel" class="panel view-pane geometry-panel" aria-label="Recorded 3D scene" hidden>
+              <div id="geometry-available" class="geometry-workspace" hidden>
+                <div class="panel-tools">
+                  <div class="panel-identity">
+                    <strong class="panel-title">3D scene</strong>
+                    <span id="geometry-status">Loading recorded geometry</span>
+                  </div>
+                  <div class="panel-actions">
+                    <button id="geometry-fit" class="tiny" type="button">Frame all</button>
+                  </div>
+                </div>
+                <canvas id="geometry-canvas" aria-label="Interactive recorded 3D scene"></canvas>
+              </div>
+              <div id="geometry-unavailable" class="geometry-empty" hidden>This FSR does not contain 3D geometry. Enable plugins.record.config.streams.geometry.enabled to record it.</div>
             </article>
           </div>
 

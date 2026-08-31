@@ -102,6 +102,37 @@ def test_loopback_service_static_api_frame_calibration_and_download(tmp_path: Pa
     assert document.closed is True
 
 
+def test_geometry_http_api_reports_absence_and_serves_recorded_assets(tmp_path: Path) -> None:
+    absent_document = FSRDocument.open(write_fixture(tmp_path / "absent.fsr"))
+    absent = ViewerService(absent_document, token=TOKEN)
+    absent.start()
+    try:
+        with request(absent, "/api/v1/geometry") as response:
+            value = json.load(response)
+            assert value["available"] is False
+            assert value["configuration_path"] == "plugins.record.config.streams.geometry.enabled"
+    finally:
+        absent.close()
+
+    document = FSRDocument.open(write_fixture(tmp_path / "geometry.fsr", geometry=True))
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    try:
+        with request(service, "/api/v1/geometry") as response:
+            assert json.load(response)["entry_count"] == 2
+        with request(service, "/api/v1/geometry/index") as response:
+            index = json.load(response)
+        triangle = next(item for item in index["entries"] if item["geometry_id"] == "geometry.triangle")
+        asset_id = triangle["resource"]["chunks"][0]["asset_id"]
+        with request(service, f"/api/v1/geometry/assets/{asset_id}") as response:
+            assert response.headers["Content-Type"] == "application/vnd.fastsim.geometry-resource"
+            assert len(response.read()) == triangle["resource"]["byte_size"]
+        with request(service, "/api/v1/geometry/frame?generation=1&tick=2") as response:
+            assert len(json.load(response)["transforms"]) == 2
+    finally:
+        service.close()
+
+
 @pytest.mark.parametrize("encoding", ("jpeg", "png"))
 @pytest.mark.parametrize(("defect", "codec_detail"), COMPRESSED_RGB_FAILURES)
 def test_compressed_camera_decode_failure_is_a_structured_http_response_and_service_stays_connected(
