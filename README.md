@@ -76,6 +76,10 @@ store mesh and primitive data once, then record only dynamic and kinematic trans
 at the configured rate; materials and simulator-private state are not duplicated into
 the 3D asset set. In the 3D workspace, drag to orbit, use right/middle drag to pan,
 scroll to zoom, use WASD/QE to move, and press `F` to frame the complete scene.
+Left-clicking rendered geometry highlights its entity and opens a State card with
+the entity/link/geometry identity, representation, motion class, scale, local pose,
+initial pose, and current-playhead world pose. Recorded entity-state channels remain
+visible below that geometry card when they are present.
 
 Standard robot-learning exports are optional and remain outside the Viewer hot path:
 
@@ -360,7 +364,7 @@ accepted as a replacement for FSR validation.
 
 ## Current release status
 
-Viewer `0.2.0a4` adds optional embedded scene geometry and the interactive 3D workspace while
+Viewer `0.2.0a5` adds exact 3D object picking and selected-object state inspection while
 retaining binary 1.0/1.1 reads. The source implementation and synthetic
 security/format vertical cover CLI inspect,
 indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera

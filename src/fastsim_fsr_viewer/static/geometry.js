@@ -3,8 +3,8 @@
 import { api, getJSON } from "/assets/api.js";
 
 const VERTEX_SHADER = `#version 300 es
-in vec3 a_position;
-in vec3 a_normal;
+layout(location = 0) in vec3 a_position;
+layout(location = 1) in vec3 a_normal;
 uniform mat4 u_model;
 uniform mat4 u_view_projection;
 out vec3 v_normal;
@@ -27,8 +27,16 @@ void main() {
   out_color = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);
 }`;
 
+const PICK_FRAGMENT_SHADER = `#version 300 es
+precision highp float;
+uniform vec4 u_pick_color;
+out vec4 out_color;
+void main() {
+  out_color = u_pick_color;
+}`;
+
 export class GeometryWorkspace {
-  constructor({ canvas, status, available, unavailable }) {
+  constructor({ canvas, status, available, unavailable, onCatalog, onSelect, onSelectionState }) {
     this.canvas = canvas;
     this.status = status;
     this.available = available;
@@ -38,12 +46,23 @@ export class GeometryWorkspace {
     this.gl = null;
     this.program = null;
     this.locations = null;
+    this.pickProgram = null;
+    this.pickLocations = null;
+    this.pickFramebuffer = null;
+    this.pickTexture = null;
+    this.pickDepth = null;
     this.renderables = [];
     this.sharedMeshes = new Map();
     this.transforms = new Map();
     this.loadPromise = null;
     this.frameRequest = 0;
     this.frameSignature = null;
+    this.currentFrame = null;
+    this.selectedGeometryId = null;
+    this.selectedEntityId = null;
+    this.onCatalog = typeof onCatalog === "function" ? onCatalog : () => {};
+    this.onSelect = typeof onSelect === "function" ? onSelect : () => {};
+    this.onSelectionState = typeof onSelectionState === "function" ? onSelectionState : () => {};
     this.target = [0, 0, 0.5];
     this.distance = 5;
     this.yaw = -0.75;
@@ -74,6 +93,18 @@ export class GeometryWorkspace {
     this.index = await getJSON("/api/v1/geometry/index");
     this.initializeGL();
     const entries = Array.isArray(this.index.entries) ? this.index.entries : [];
+    const resources = new Map();
+    entries.forEach((entry) => {
+      if (entry.resource?.sha256 && !resources.has(entry.resource.sha256))
+        resources.set(entry.resource.sha256, entry.resource);
+    });
+    let loaded = 0;
+    await mapLimited([...resources.values()], 16, async (resource) => {
+      await this.resourceMesh(resource);
+      loaded += 1;
+      if (loaded % 64 === 0 || loaded === resources.size)
+        this.status.textContent = `Loading geometry ${loaded.toLocaleString()} / ${resources.size.toLocaleString()}`;
+    });
     for (const entry of entries) {
       const pose = entry.initial_world_pose;
       if (pose) this.transforms.set(entry.geometry_id, pose);
@@ -84,9 +115,11 @@ export class GeometryWorkspace {
           entry,
           localMatrix: part.localMatrix || identity(),
           mesh: part.mesh,
+          pickId: this.renderables.length + 1,
         });
       });
     }
+    this.onCatalog(entries);
     this.status.textContent = `${entries.length.toLocaleString()} geometry items`;
     this.fit();
   }
@@ -100,6 +133,12 @@ export class GeometryWorkspace {
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS))
       throw new Error(`3D shader link failed: ${gl.getProgramInfoLog(program)}`);
+    const pickProgram = gl.createProgram();
+    gl.attachShader(pickProgram, shader(gl, gl.VERTEX_SHADER, VERTEX_SHADER));
+    gl.attachShader(pickProgram, shader(gl, gl.FRAGMENT_SHADER, PICK_FRAGMENT_SHADER));
+    gl.linkProgram(pickProgram);
+    if (!gl.getProgramParameter(pickProgram, gl.LINK_STATUS))
+      throw new Error(`3D picking shader link failed: ${gl.getProgramInfoLog(pickProgram)}`);
     this.gl = gl;
     this.program = program;
     this.locations = {
@@ -109,6 +148,17 @@ export class GeometryWorkspace {
       viewProjection: gl.getUniformLocation(program, "u_view_projection"),
       color: gl.getUniformLocation(program, "u_color"),
     };
+    this.pickProgram = pickProgram;
+    this.pickLocations = {
+      position: gl.getAttribLocation(pickProgram, "a_position"),
+      model: gl.getUniformLocation(pickProgram, "u_model"),
+      viewProjection: gl.getUniformLocation(pickProgram, "u_view_projection"),
+      color: gl.getUniformLocation(pickProgram, "u_pick_color"),
+    };
+    this.pickFramebuffer = gl.createFramebuffer();
+    this.pickTexture = gl.createTexture();
+    this.pickDepth = gl.createRenderbuffer();
+    this.resizePickTarget(this.canvas.width, this.canvas.height);
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
     gl.cullFace(gl.BACK);
@@ -196,9 +246,12 @@ export class GeometryWorkspace {
       quat_xyzw: item.orientation_xyzw,
       xyz_m: item.position_m,
     }));
+    this.currentFrame = frame;
     this.frameSignature = signature;
     this.status.textContent = `${this.renderables.length.toLocaleString()} geometry items · tick ${frame.sim_tick}`;
     this.draw();
+    const selection = this.selectionState();
+    if (selection) this.onSelectionState(selection);
   }
 
   fit() {
@@ -232,6 +285,7 @@ export class GeometryWorkspace {
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
+      this.resizePickTarget(width, height);
     }
     this.draw();
   }
@@ -243,37 +297,140 @@ export class GeometryWorkspace {
     gl.clearColor(0.055, 0.07, 0.085, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(this.program);
-    const eye = [
-        this.target[0] + this.distance * Math.cos(this.pitch) * Math.cos(this.yaw),
-        this.target[1] + this.distance * Math.cos(this.pitch) * Math.sin(this.yaw),
-        this.target[2] + this.distance * Math.sin(this.pitch),
-      ],
-      view = lookAt(eye, this.target, [0, 0, 1]),
-      projection = perspective(0.75, this.canvas.width / this.canvas.height, Math.max(0.01, this.distance / 1000), this.distance * 50),
-      viewProjection = multiply(projection, view);
+    const viewProjection = this.viewProjection();
     gl.uniformMatrix4fv(this.locations.viewProjection, false, viewProjection);
     this.renderables.forEach(({ color, entry, localMatrix, mesh }) => {
       const pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose,
         model = multiply(poseMatrix(pose, entry.scale_xyz || [1, 1, 1]), localMatrix);
       gl.uniformMatrix4fv(this.locations.model, false, model);
-      gl.uniform3fv(this.locations.color, color);
+      gl.uniform3fv(
+        this.locations.color,
+        entry.entity_id === this.selectedEntityId ? [1.0, 0.52, 0.12] : color,
+      );
       gl.bindVertexArray(mesh.vao);
       gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
     });
     gl.bindVertexArray(null);
   }
 
+  viewProjection() {
+    const eye = [
+        this.target[0] + this.distance * Math.cos(this.pitch) * Math.cos(this.yaw),
+        this.target[1] + this.distance * Math.cos(this.pitch) * Math.sin(this.yaw),
+        this.target[2] + this.distance * Math.sin(this.pitch),
+      ],
+      view = lookAt(eye, this.target, [0, 0, 1]),
+      projection = perspective(
+        0.75,
+        this.canvas.width / this.canvas.height,
+        Math.max(0.01, this.distance / 1000),
+        this.distance * 50,
+      );
+    return multiply(projection, view);
+  }
+
+  resizePickTarget(width, height) {
+    const gl = this.gl;
+    if (!gl || !this.pickFramebuffer || !this.pickTexture || !this.pickDepth) return;
+    gl.bindTexture(gl.TEXTURE_2D, this.pickTexture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.pickDepth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pickFramebuffer);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.pickTexture, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.pickDepth);
+    const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    if (status !== gl.FRAMEBUFFER_COMPLETE) throw new Error("3D picking framebuffer is incomplete.");
+  }
+
+  pickAt(clientX, clientY) {
+    const gl = this.gl,
+      rect = this.canvas.getBoundingClientRect();
+    if (!gl || !this.pickFramebuffer || !this.pickProgram || !rect.width || !rect.height) return;
+    const x = Math.max(0, Math.min(this.canvas.width - 1, Math.floor((clientX - rect.left) * this.canvas.width / rect.width))),
+      y = Math.max(0, Math.min(this.canvas.height - 1, Math.floor((rect.bottom - clientY) * this.canvas.height / rect.height))),
+      pixel = new Uint8Array(4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.pickFramebuffer);
+    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(this.pickProgram);
+    gl.uniformMatrix4fv(this.pickLocations.viewProjection, false, this.viewProjection());
+    this.renderables.forEach(({ entry, localMatrix, mesh, pickId }) => {
+      const pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose,
+        model = multiply(poseMatrix(pose, entry.scale_xyz || [1, 1, 1]), localMatrix);
+      gl.uniformMatrix4fv(this.pickLocations.model, false, model);
+      gl.uniform4f(
+        this.pickLocations.color,
+        (pickId & 255) / 255,
+        ((pickId >> 8) & 255) / 255,
+        ((pickId >> 16) & 255) / 255,
+        1,
+      );
+      gl.bindVertexArray(mesh.vao);
+      gl.drawElements(gl.TRIANGLES, mesh.count, gl.UNSIGNED_INT, 0);
+    });
+    gl.readPixels(x, y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const pickId = pixel[0] | (pixel[1] << 8) | (pixel[2] << 16),
+      picked = pickId ? this.renderables[pickId - 1] : null;
+    this.selectedGeometryId = picked?.entry.geometry_id || null;
+    this.selectedEntityId = picked?.entry.entity_id || null;
+    this.draw();
+    this.onSelect(this.selectionState());
+  }
+
+  selectionState() {
+    const rendered = this.renderables.find(({ entry }) => entry.geometry_id === this.selectedGeometryId);
+    if (!rendered) return null;
+    const { entry } = rendered,
+      pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose || null;
+    return {
+      entity_id: entry.entity_id || null,
+      geometry_id: entry.geometry_id,
+      link_id: entry.link_id || null,
+      purpose: entry.purpose || null,
+      representation: entry.representation || null,
+      motion_class: entry.motion_class || null,
+      scale_xyz: entry.scale_xyz || [1, 1, 1],
+      local_pose: entry.local_pose || null,
+      initial_world_pose: entry.initial_world_pose || null,
+      current_world_pose: pose,
+      generation: this.currentFrame?.generation ?? this.index?.initial_transform?.generation ?? null,
+      sim_tick: this.currentFrame?.sim_tick ?? this.index?.initial_transform?.sim_tick ?? null,
+      sim_time_s: this.currentFrame?.sim_time_s ?? this.index?.initial_transform?.sim_time_s ?? null,
+    };
+  }
+
+  clearSelection() {
+    this.selectedGeometryId = null;
+    this.selectedEntityId = null;
+    this.draw();
+  }
+
   installControls() {
     this.canvas.addEventListener("contextmenu", (event) => event.preventDefault());
     this.canvas.addEventListener("pointerdown", (event) => {
       this.canvas.setPointerCapture(event.pointerId);
-      this.pointer = { button: event.button, x: event.clientX, y: event.clientY };
+      this.pointer = {
+        button: event.button,
+        moved: false,
+        startX: event.clientX,
+        startY: event.clientY,
+        x: event.clientX,
+        y: event.clientY,
+      };
       this.canvas.focus();
     });
     this.canvas.addEventListener("pointermove", (event) => {
       if (!this.pointer) return;
       const dx = event.clientX - this.pointer.x,
         dy = event.clientY - this.pointer.y;
+      if (Math.hypot(event.clientX - this.pointer.startX, event.clientY - this.pointer.startY) > 4)
+        this.pointer.moved = true;
       this.pointer.x = event.clientX;
       this.pointer.y = event.clientY;
       if (this.pointer.button === 0) {
@@ -287,8 +444,12 @@ export class GeometryWorkspace {
       }
       this.draw();
     });
+    this.canvas.addEventListener("pointerup", (event) => {
+      const pointer = this.pointer;
+      this.pointer = null;
+      if (pointer?.button === 0 && !pointer.moved) this.pickAt(event.clientX, event.clientY);
+    });
     const release = () => { this.pointer = null; };
-    this.canvas.addEventListener("pointerup", release);
     this.canvas.addEventListener("pointercancel", release);
     this.canvas.addEventListener("wheel", (event) => {
       event.preventDefault();
@@ -326,6 +487,18 @@ function shader(gl, kind, source) {
   gl.compileShader(value);
   if (!gl.getShaderParameter(value, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(value));
   return value;
+}
+
+async function mapLimited(values, concurrency, operation) {
+  let cursor = 0;
+  async function worker() {
+    while (cursor < values.length) {
+      const index = cursor;
+      cursor += 1;
+      await operation(values[index]);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, worker));
 }
 
 function readVertices(buffer, dtype, count) {

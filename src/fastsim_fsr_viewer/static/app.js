@@ -100,6 +100,8 @@ const state = {
   curveHoverFrame: null,
   curveLayout: null,
   selectedEntity: null,
+  selectedGeometry: null,
+  selectedEntityValues: [],
   selectedAxis: null,
   selectedAxes: new Set(),
   currentValuesLast: 0,
@@ -126,6 +128,9 @@ const geometryWorkspace = new GeometryWorkspace({
   canvas: $("geometry-canvas"),
   status: $("geometry-status"),
   unavailable: $("geometry-unavailable"),
+  onCatalog: mergeGeometryCatalog,
+  onSelect: handleGeometryPick,
+  onSelectionState: updateGeometrySelectionState,
 });
 
 async function boot() {
@@ -487,6 +492,119 @@ function renderEntityState(values) {
   });
 }
 
+function mergeGeometryCatalog(entries) {
+  if (!state.workspace || !Array.isArray(entries)) return;
+  const hierarchy = Array.isArray(state.workspace.hierarchy) ? state.workspace.hierarchy : [],
+    known = new Set(hierarchy.map((item) => item.id));
+  entries.forEach((entry) => {
+    const id = entry?.entity_id;
+    if (typeof id !== "string" || !id || known.has(id)) return;
+    const parts = id.split("."),
+      label = parts.at(-1) || id,
+      kind = parts.length > 1 ? parts[0] : "entities";
+    hierarchy.push({ id, label, kind, children: [] });
+    known.add(id);
+  });
+  hierarchy.sort((left, right) => left.id.localeCompare(right.id));
+  state.workspace.hierarchy = hierarchy;
+  renderHierarchy();
+}
+
+function geometryStateRecord(selection) {
+  if (!selection) return null;
+  return {
+    channel: "3D geometry",
+    value: {
+      entity_id: selection.entity_id,
+      geometry_id: selection.geometry_id,
+      link_id: selection.link_id,
+      representation: selection.representation,
+      purpose: selection.purpose,
+      motion_class: selection.motion_class,
+      scale_xyz: selection.scale_xyz,
+      current_world_pose: selection.current_world_pose,
+      initial_world_pose: selection.initial_world_pose,
+      local_pose: selection.local_pose,
+      generation: selection.generation,
+      sim_tick: selection.sim_tick,
+      sim_time_s: selection.sim_time_s,
+    },
+  };
+}
+
+function renderSelectedState() {
+  const geometry = geometryStateRecord(state.selectedGeometry),
+    values = geometry ? [geometry, ...state.selectedEntityValues] : state.selectedEntityValues;
+  if (values.length) renderEntityState(values);
+  else if (state.selectedEntity)
+    renderStateMessage("No recorded state", "No value was committed for this entity at the current position.");
+  else renderStateMessage("No entity selected", "Select an object in the 3D scene or Scene hierarchy to inspect it.");
+}
+
+async function loadSelectedEntityState() {
+  const item = semanticClock(),
+    entity = state.selectedEntity;
+  if (!item || !entity) {
+    state.selectedEntityValues = [];
+    renderSelectedState();
+    return;
+  }
+  const query = new URLSearchParams({
+    entity,
+    generation: String(item.generation),
+    tick: String(item.tick),
+    limit: "32",
+  });
+  const data = await getJSON(`/api/v1/entity-state?${query}`);
+  if (state.selectedEntity !== entity) return;
+  state.selectedEntityValues = Array.isArray(data.values) ? data.values : [];
+  renderSelectedState();
+}
+
+async function handleGeometryPick(selection) {
+  state.selectedGeometry = selection;
+  state.selectedEntity = selection?.entity_id || null;
+  state.selectedEntityValues = [];
+  renderHierarchy();
+  state.selectedAxis = null;
+  state.selectedAxes.clear();
+  renderCurvePicker();
+  refreshCurves().catch(showError);
+  renderSelectedState();
+  if (!selection) return;
+  try {
+    await loadSelectedEntityState();
+  } catch (error) {
+    renderSelectedState();
+    showError(error);
+  }
+}
+
+function updateGeometrySelectionState(selection) {
+  if (!selection || selection.geometry_id !== state.selectedGeometry?.geometry_id) return;
+  state.selectedGeometry = selection;
+  renderSelectedState();
+}
+
+async function selectHierarchyEntity(entityId) {
+  state.selectedEntity = entityId;
+  state.selectedGeometry = null;
+  state.selectedEntityValues = [];
+  geometryWorkspace.clearSelection();
+  renderHierarchy();
+  state.selectedAxis = null;
+  state.selectedAxes.clear();
+  renderCurvePicker();
+  refreshCurves().catch(showError);
+  renderStateMessage("Loading state", "Reading the selected entity at the current recording position.");
+  try {
+    await loadSelectedEntityState();
+  } catch (error) {
+    renderStateMessage("State unavailable", error.message || String(error), "error");
+    showError(error);
+  }
+}
+
 function renderHierarchy() {
   const root = $("hierarchy");
   root.replaceChildren();
@@ -510,30 +628,7 @@ function renderHierarchy() {
     path.textContent = entity.id;
     copy.append(label, path);
     button.append(kind, copy);
-    button.onclick = async () => {
-      state.selectedEntity = entity.id;
-      renderHierarchy();
-      state.selectedAxis = null;
-      state.selectedAxes.clear();
-      renderCurvePicker();
-      refreshCurves().catch(showError);
-      const item = semanticClock();
-      if (!item) return;
-      try {
-        renderStateMessage("Loading state", "Reading the selected entity at the current recording position.");
-        const query = new URLSearchParams({
-          entity: entity.id,
-          generation: String(item.generation),
-          tick: String(item.tick),
-          limit: "32",
-        });
-        const data = await getJSON(`/api/v1/entity-state?${query}`);
-        renderEntityState(data.values);
-      } catch (error) {
-        renderStateMessage("State unavailable", error.message || String(error), "error");
-        showError(error);
-      }
-    };
+    button.onclick = () => selectHierarchyEntity(entity.id);
     root.append(button);
   });
 }
@@ -1125,7 +1220,10 @@ async function updateCurrentValues() {
         position = data.values.find(
           (value) => value.channel === "robot.joint_position",
         )?.value;
-      if (state.selectedEntity) renderEntityState(data.values);
+      if (state.selectedEntity) {
+        state.selectedEntityValues = Array.isArray(data.values) ? data.values : [];
+        renderSelectedState();
+      }
       rows.forEach((row) => {
         const value =
           row.type === "observation" ? position?.[row.component] : null;

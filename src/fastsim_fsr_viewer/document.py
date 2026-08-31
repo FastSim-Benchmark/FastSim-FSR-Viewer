@@ -49,6 +49,7 @@ _GEOMETRY_INDEX_ASSET_ID = "scene.geometry.index"
 _GEOMETRY_INDEX_CODEC = "fastsim-scene-geometry-zlib-json-v1"
 _GEOMETRY_CHUNK_CODEC = "fastsim-scene-geometry-zlib-v1"
 _GEOMETRY_DECODE_LIMIT = 64 << 20
+_GEOMETRY_JSON_NODE_LIMIT = 2_000_000
 _GEOMETRY_EMPTY_MESSAGE = (
     "This FSR does not contain 3D geometry. Enable "
     "plugins.record.config.streams.geometry.enabled to record it."
@@ -242,7 +243,14 @@ class FSRDocument:
         self._require_open()
         if _GEOMETRY_INDEX_ASSET_ID not in self._assets:
             raise KeyError(_GEOMETRY_INDEX_ASSET_ID)
-        return cast(dict[str, Any], to_json_value(self._geometry_index()))
+        # One geometry entry contains several nested poses, resource descriptors,
+        # chunk references and semantic fields.  A realistic scanned environment
+        # can therefore exceed the generic 100k-node response budget while staying
+        # well inside the separately bounded 64 MiB geometry-index payload.
+        return cast(
+            dict[str, Any],
+            to_json_value(self._geometry_index(), max_nodes=_GEOMETRY_JSON_NODE_LIMIT),
+        )
 
     @_leased
     def geometry_asset(self, asset_id: str) -> tuple[bytes, dict[str, Any]]:

@@ -28,7 +28,7 @@ def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency(
 
 def test_runtime_dependency_is_exactly_the_simulator_free_recording_format() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "0.2.0a4"
+    assert pyproject["project"]["version"] == "0.2.0a5"
     assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.2"]
 
 
@@ -80,6 +80,8 @@ def test_workspace_supports_camera_curve_geometry_and_combined_modes_with_real_m
     root = Path(__file__).parents[1]
     page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
     app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
+    geometry = (root / "src" / "fastsim_fsr_viewer" / "static" / "geometry.js").read_text()
+    document = (root / "src" / "fastsim_fsr_viewer" / "document.py").read_text()
     for mode in ("cameras", "curves", "geometry", "both"):
         assert f'id="view-mode-{mode}"' in page
         assert f'setViewMode("{mode}")' in app
@@ -89,6 +91,17 @@ def test_workspace_supports_camera_curve_geometry_and_combined_modes_with_real_m
     assert 'id="curve-picker-options"' in page
     assert 'id="geometry-canvas"' in page
     assert "plugins.record.config.streams.geometry.enabled" in page
+    assert "PICK_FRAGMENT_SHADER" in geometry
+    assert "pickAt(clientX, clientY)" in geometry
+    assert "gl.readPixels" in geometry
+    assert "mapLimited([...resources.values()], 16" in geometry
+    assert "_GEOMETRY_JSON_NODE_LIMIT = 2_000_000" in document
+    assert "max_nodes=_GEOMETRY_JSON_NODE_LIMIT" in document
+    assert "onSelect(this.selectionState())" in geometry
+    assert "current_world_pose" in geometry
+    assert "onSelect: handleGeometryPick" in app
+    assert 'channel: "3D geometry"' in app
+    assert "mergeGeometryCatalog" in app
 
 
 def test_timeline_workflow_has_stable_data_axis_play_range_and_export_ids() -> None:
