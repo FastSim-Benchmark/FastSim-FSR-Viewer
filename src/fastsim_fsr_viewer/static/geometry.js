@@ -405,6 +405,14 @@ export class GeometryWorkspace {
     };
   }
 
+  selectEntity(entityId) {
+    const rendered = this.renderables.find(({ entry }) => entry.entity_id === entityId);
+    this.selectedEntityId = entityId || null;
+    this.selectedGeometryId = rendered?.entry.geometry_id || null;
+    this.draw();
+    return this.selectionState();
+  }
+
   clearSelection() {
     this.selectedGeometryId = null;
     this.selectedEntityId = null;

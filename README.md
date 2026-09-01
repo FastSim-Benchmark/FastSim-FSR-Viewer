@@ -364,8 +364,9 @@ accepted as a replacement for FSR validation.
 
 ## Current release status
 
-Viewer `0.2.0a5` adds exact 3D object picking and selected-object state inspection while
-retaining binary 1.0/1.1 reads. The source implementation and synthetic
+Viewer `0.2.0a6` keeps Scene-hierarchy and 3D-canvas selection synchronized, so either
+interaction shows the same recorded geometry state at the current cursor position. It
+retains binary 1.0/1.1 reads. The source implementation and synthetic
 security/format vertical cover CLI inspect,
 indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera
 calibration, the protected loopback service, the independent frontend, Linux file

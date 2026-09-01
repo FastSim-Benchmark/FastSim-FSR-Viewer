@@ -28,7 +28,7 @@ def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency(
 
 def test_runtime_dependency_is_exactly_the_simulator_free_recording_format() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "0.2.0a5"
+    assert pyproject["project"]["version"] == "0.2.0a6"
     assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.2"]
 
 
@@ -98,6 +98,8 @@ def test_workspace_supports_camera_curve_geometry_and_combined_modes_with_real_m
     assert "_GEOMETRY_JSON_NODE_LIMIT = 2_000_000" in document
     assert "max_nodes=_GEOMETRY_JSON_NODE_LIMIT" in document
     assert "onSelect(this.selectionState())" in geometry
+    assert "selectEntity(entityId)" in geometry
+    assert "state.selectedGeometry = geometryWorkspace.selectEntity(entityId);" in app
     assert "current_world_pose" in geometry
     assert "onSelect: handleGeometryPick" in app
     assert 'channel: "3D geometry"' in app

@@ -588,9 +588,8 @@ function updateGeometrySelectionState(selection) {
 
 async function selectHierarchyEntity(entityId) {
   state.selectedEntity = entityId;
-  state.selectedGeometry = null;
+  state.selectedGeometry = geometryWorkspace.selectEntity(entityId);
   state.selectedEntityValues = [];
-  geometryWorkspace.clearSelection();
   renderHierarchy();
   state.selectedAxis = null;
   state.selectedAxes.clear();
