@@ -28,7 +28,7 @@ def test_product_has_no_runtime_simulator_backend_or_remote_frontend_dependency(
 
 def test_runtime_dependency_is_exactly_the_simulator_free_recording_format() -> None:
     pyproject = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert pyproject["project"]["version"] == "0.2.0a6"
+    assert pyproject["project"]["version"] == "0.2.0a7"
     assert pyproject["project"]["dependencies"] == ["fastsim-recording-format[images]==0.3.2"]
 
 
@@ -74,6 +74,31 @@ def test_scene_and_state_are_simultaneously_visible_stacked_inspector_sections()
     assert 'id="inspect-tab-scene"' not in page
     assert 'id="inspect-tab-state"' not in page
     assert 'activateTab($("inspect-tab-state"))' not in app
+
+
+def test_scene_entities_offer_a_native_context_menu_and_detailed_current_state_dialog() -> None:
+    root = Path(__file__).parents[1]
+    page = (root / "src" / "fastsim_fsr_viewer" / "static" / "index.html").read_text()
+    app = (root / "src" / "fastsim_fsr_viewer" / "static" / "app.js").read_text()
+    geometry = (root / "src" / "fastsim_fsr_viewer" / "static" / "geometry.js").read_text()
+    assert 'id="entity-context-menu"' in page
+    assert 'id="entity-details-dialog"' in page
+    for action in ("focus", "details", "isolate", "hide", "show-all", "copy-id", "copy-state"):
+        assert f'data-entity-action="{action}"' in page
+    assert "button.oncontextmenu" in app
+    assert "openEntityContextMenu(entity" in app
+    assert "entityDetailsPayload()" in app
+    assert "renderEntityDetails()" in app
+    assert 'setViewMode("geometry")' in app
+    for method in (
+        "focusEntity(entityId)",
+        "isolateEntity(entityId)",
+        "hideEntity(entityId)",
+        "showEntity(entityId)",
+        "showAllEntities()",
+        "visibilityState(entityId)",
+    ):
+        assert method in geometry
 
 
 def test_workspace_supports_camera_curve_geometry_and_combined_modes_with_real_multi_pickers() -> None:
@@ -253,7 +278,7 @@ def test_rich_camera_and_state_surfaces_preserve_safe_dynamic_dom_contracts() ->
         "stream.kind || typeFor(stream, 1)",
         "frame.dataset.tooltip =",
         'frame.removeAttribute("title")',
-        "function renderEntityState(values)",
+        "function renderEntityState(values, root",
         "function stateValue(value, depth = 0)",
         "function installTooltips()",
     ):

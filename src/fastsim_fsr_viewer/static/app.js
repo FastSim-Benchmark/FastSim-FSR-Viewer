@@ -102,6 +102,7 @@ const state = {
   selectedEntity: null,
   selectedGeometry: null,
   selectedEntityValues: [],
+  contextEntity: null,
   selectedAxis: null,
   selectedAxes: new Set(),
   currentValuesLast: 0,
@@ -446,9 +447,8 @@ function stateValue(value, depth = 0) {
   return fields;
 }
 
-function renderStateMessage(title, detail, tone = "neutral") {
-  const root = $("entity-state"),
-    message = document.createElement("div"),
+function renderStateMessage(title, detail, tone = "neutral", root = $("entity-state")) {
+  const message = document.createElement("div"),
     heading = document.createElement("strong"),
     copy = document.createElement("span");
   message.className = `empty-state compact ${tone}`;
@@ -458,8 +458,7 @@ function renderStateMessage(title, detail, tone = "neutral") {
   root.replaceChildren(message);
 }
 
-function renderEntityState(values) {
-  const root = $("entity-state");
+function renderEntityState(values, root = $("entity-state")) {
   root.replaceChildren();
   if (!Array.isArray(values) || !values.length) {
     renderStateMessage("No recorded state", "No value was committed for this entity at the current position.");
@@ -539,6 +538,7 @@ function renderSelectedState() {
   else if (state.selectedEntity)
     renderStateMessage("No recorded state", "No value was committed for this entity at the current position.");
   else renderStateMessage("No entity selected", "Select an object in the 3D scene or Scene hierarchy to inspect it.");
+  if ($("entity-details-dialog").open) renderEntityDetails();
 }
 
 async function loadSelectedEntityState() {
@@ -628,8 +628,205 @@ function renderHierarchy() {
     copy.append(label, path);
     button.append(kind, copy);
     button.onclick = () => selectHierarchyEntity(entity.id);
+    button.oncontextmenu = (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      selectHierarchyEntity(entity.id).catch(showError);
+      openEntityContextMenu(entity, event.clientX, event.clientY, button);
+    };
+    button.classList.toggle("context-target", state.contextEntity?.id === entity.id);
     root.append(button);
   });
+}
+
+function hierarchyEntity(entityId) {
+  return state.workspace?.hierarchy?.find((entity) => entity.id === entityId) || {
+    id: entityId,
+    label: entityId?.split(".").at(-1) || entityId || "Entity",
+    kind: "entities",
+  };
+}
+
+function selectedStateRecords() {
+  const geometry = geometryStateRecord(state.selectedGeometry);
+  return geometry ? [geometry, ...state.selectedEntityValues] : [...state.selectedEntityValues];
+}
+
+function entityDetailsPayload() {
+  const entity = hierarchyEntity(state.selectedEntity),
+    clock = semanticClock();
+  return {
+    entity: {
+      id: entity.id,
+      label: entity.label,
+      kind: entity.kind || "entities",
+      metadata: entity,
+    },
+    cursor: clock
+      ? {
+          generation: clock.generation,
+          sim_tick: clock.tick,
+          sim_time_s: clock.sim_time_s,
+          record_sequence: clock.record_sequence,
+        }
+      : null,
+    values: selectedStateRecords(),
+  };
+}
+
+function renderEntityDetails() {
+  if (!state.selectedEntity) return;
+  const payload = entityDetailsPayload(),
+    entity = payload.entity,
+    cursor = payload.cursor,
+    root = $("entity-details-state");
+  $("entity-details-title").textContent = `${entity.label} details`;
+  $("entity-details-name").textContent = entity.label;
+  $("entity-details-id").textContent = entity.id;
+  $("entity-details-kind").textContent = entityKindLabel(entity.kind);
+  $("entity-details-generation").textContent = cursor?.generation ?? "—";
+  $("entity-details-tick").textContent = cursor?.sim_tick ?? "—";
+  $("entity-details-time").textContent = Number.isFinite(cursor?.sim_time_s)
+    ? `${cursor.sim_time_s.toFixed(4)} s`
+    : "—";
+  if (payload.values.length) renderEntityState(payload.values, root);
+  else renderStateMessage("No recorded state", "No value was committed for this entity at the current position.", "neutral", root);
+  $("entity-details-json").textContent = JSON.stringify(payload, null, 2);
+}
+
+function openEntityDetails() {
+  if (!state.selectedEntity) return;
+  renderEntityDetails();
+  const dialog = $("entity-details-dialog");
+  if (!dialog.open) dialog.showModal();
+}
+
+function closeEntityDetails() {
+  const dialog = $("entity-details-dialog");
+  if (dialog.open) dialog.close();
+}
+
+function closeEntityContextMenu() {
+  const menu = $("entity-context-menu");
+  if (menu.hidden) return;
+  menu.hidden = true;
+  state.contextEntity = null;
+  renderHierarchy();
+}
+
+function openEntityContextMenu(entity, clientX, clientY, anchor) {
+  const menu = $("entity-context-menu"),
+    rect = anchor.getBoundingClientRect(),
+    x = clientX || rect.left + Math.min(40, rect.width / 2),
+    y = clientY || rect.top + Math.min(30, rect.height / 2),
+    geometryAvailable = Boolean(state.geometry?.available),
+    visibility = geometryWorkspace.visibilityState(entity.id);
+  state.contextEntity = entity;
+  $("entity-context-name").textContent = entity.label;
+  $("entity-context-id").textContent = entity.id;
+  menu.querySelector('[data-entity-action="focus"]').disabled = !geometryAvailable;
+  menu.querySelector('[data-entity-action="isolate"]').disabled = !geometryAvailable;
+  menu.querySelector('[data-entity-action="hide"]').disabled = !geometryAvailable;
+  menu.querySelector('[data-entity-action="show-all"]').disabled = !visibility.filtered;
+  menu.querySelector('[data-entity-action="isolate"]').textContent = visibility.isolated
+    ? "Exit isolation"
+    : "Isolate in 3D";
+  menu.querySelector('[data-entity-action="hide"]').textContent = visibility.hidden
+    ? "Show in 3D"
+    : "Hide in 3D";
+  menu.hidden = false;
+  menu.style.left = "0px";
+  menu.style.top = "0px";
+  const bounds = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(6, Math.min(window.innerWidth - bounds.width - 6, x))}px`;
+  menu.style.top = `${Math.max(6, Math.min(window.innerHeight - bounds.height - 6, y))}px`;
+  renderHierarchy();
+  menu.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+}
+
+async function activateGeometryEntity(entityId) {
+  if (!state.geometry?.available) {
+    toast("This recording does not contain 3D geometry.");
+    return false;
+  }
+  setViewMode("geometry");
+  await geometryWorkspace.activate();
+  await updateGeometryAtCursor();
+  state.selectedGeometry = geometryWorkspace.selectEntity(entityId);
+  renderSelectedState();
+  return geometryWorkspace.visibilityState(entityId).available;
+}
+
+async function copyText(text, message) {
+  let copied = false;
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      copied = true;
+    } catch (_) {
+      copied = false;
+    }
+  }
+  if (!copied) {
+    const input = document.createElement("textarea");
+    input.value = text;
+    input.setAttribute("readonly", "");
+    input.style.position = "fixed";
+    input.style.opacity = "0";
+    document.body.append(input);
+    input.select();
+    try {
+      copied = document.execCommand("copy");
+    } finally {
+      input.remove();
+    }
+  }
+  if (!copied) throw new Error("The browser did not allow clipboard access.");
+  toast(message);
+}
+
+async function runEntityAction(action, entity) {
+  const entityId = entity.id;
+  if (action === "details") {
+    openEntityDetails();
+    return;
+  }
+  if (action === "copy-id") {
+    await copyText(entityId, "Entity ID copied.");
+    return;
+  }
+  if (action === "copy-state") {
+    await copyText(JSON.stringify(entityDetailsPayload(), null, 2), "Current entity state copied.");
+    return;
+  }
+  if (!(await activateGeometryEntity(entityId))) {
+    toast("This entity has no recorded 3D geometry.");
+    return;
+  }
+  const visibility = geometryWorkspace.visibilityState(entityId);
+  if (action === "focus") {
+    geometryWorkspace.focusEntity(entityId);
+    toast(`Focused ${entity.label}.`);
+  } else if (action === "isolate") {
+    if (visibility.isolated) {
+      geometryWorkspace.showAllEntities();
+      toast("All entities are visible.");
+    } else {
+      geometryWorkspace.isolateEntity(entityId);
+      toast(`Isolated ${entity.label}.`);
+    }
+  } else if (action === "hide") {
+    if (visibility.hidden) {
+      geometryWorkspace.showEntity(entityId);
+      toast(`${entity.label} is visible.`);
+    } else {
+      geometryWorkspace.hideEntity(entityId);
+      toast(`${entity.label} is hidden in the 3D view.`);
+    }
+  } else if (action === "show-all") {
+    geometryWorkspace.showAllEntities();
+    toast("All entities are visible.");
+  }
 }
 
 async function refreshTimeline() {
@@ -3303,6 +3500,49 @@ $("curve-fit").onclick = () => {
   setTimelineZoom(1, axis().min);
   drawCurves();
 };
+$("entity-context-menu").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-entity-action]"),
+    entity = state.contextEntity;
+  if (!button || button.disabled || !entity) return;
+  const action = button.dataset.entityAction;
+  closeEntityContextMenu();
+  runEntityAction(action, entity).catch(showError);
+});
+$("entity-context-menu").addEventListener("keydown", (event) => {
+  const buttons = [...$("entity-context-menu").querySelectorAll("button:not(:disabled)")],
+    index = buttons.indexOf(document.activeElement);
+  let next = null;
+  if (event.key === "ArrowDown") next = buttons[(index + 1 + buttons.length) % buttons.length];
+  else if (event.key === "ArrowUp") next = buttons[(index - 1 + buttons.length) % buttons.length];
+  else if (event.key === "Home") next = buttons[0];
+  else if (event.key === "End") next = buttons.at(-1);
+  else if (event.key === "Escape") {
+    closeEntityContextMenu();
+    return;
+  }
+  if (!next) return;
+  event.preventDefault();
+  next.focus();
+});
+document.addEventListener("pointerdown", (event) => {
+  if (!$("entity-context-menu").hidden && !$("entity-context-menu").contains(event.target))
+    closeEntityContextMenu();
+});
+document.addEventListener("contextmenu", (event) => {
+  if (!event.target.closest(".entity-row") && !event.target.closest("#entity-context-menu"))
+    closeEntityContextMenu();
+});
+window.addEventListener("blur", closeEntityContextMenu);
+window.addEventListener("resize", closeEntityContextMenu);
+$("entity-details-close").onclick = closeEntityDetails;
+$("entity-details-done").onclick = closeEntityDetails;
+$("entity-details-copy-id").onclick = () =>
+  copyText(state.selectedEntity || "", "Entity ID copied.").catch(showError);
+$("entity-details-copy-state").onclick = () =>
+  copyText(JSON.stringify(entityDetailsPayload(), null, 2), "Current entity state copied.").catch(showError);
+$("entity-details-dialog").addEventListener("click", (event) => {
+  if (event.target === $("entity-details-dialog")) closeEntityDetails();
+});
 $("export-open").onclick = openExportDialog;
 $("export-close").onclick = closeExportDialog;
 $("export-cancel").onclick = closeExportDialog;

@@ -398,6 +398,61 @@
       </form>
     </dialog>
 
+    <dialog id="entity-details-dialog" class="entity-details-dialog" aria-labelledby="entity-details-title">
+      <section>
+        <header>
+          <div class="dialog-title">
+            <span>Recorded entity</span>
+            <h2 id="entity-details-title">Entity details</h2>
+          </div>
+          <button id="entity-details-close" class="ghost" type="button" aria-label="Close entity details">×</button>
+        </header>
+        <div class="entity-details-summary">
+          <div>
+            <strong id="entity-details-name">—</strong>
+            <span id="entity-details-id">—</span>
+          </div>
+          <dl>
+            <div><dt>Kind</dt><dd id="entity-details-kind">—</dd></div>
+            <div><dt>Generation</dt><dd id="entity-details-generation">—</dd></div>
+            <div><dt>Tick</dt><dd id="entity-details-tick">—</dd></div>
+            <div><dt>Sim time</dt><dd id="entity-details-time">—</dd></div>
+          </dl>
+        </div>
+        <div class="entity-details-content">
+          <section>
+            <h3>Decoded state</h3>
+            <div id="entity-details-state" class="entity-state"></div>
+          </section>
+          <section>
+            <h3>Current snapshot</h3>
+            <pre id="entity-details-json" tabindex="0"></pre>
+          </section>
+        </div>
+        <footer>
+          <button id="entity-details-copy-id" class="ghost" type="button">Copy entity ID</button>
+          <button id="entity-details-copy-state" class="ghost" type="button">Copy state JSON</button>
+          <button id="entity-details-done" class="primary" type="button">Done</button>
+        </footer>
+      </section>
+    </dialog>
+
+    <div id="entity-context-menu" class="entity-context-menu" role="menu" aria-label="Entity actions" hidden>
+      <header>
+        <strong id="entity-context-name">Entity</strong>
+        <span id="entity-context-id">—</span>
+      </header>
+      <button type="button" role="menuitem" data-entity-action="focus">Focus in 3D</button>
+      <button type="button" role="menuitem" data-entity-action="details">View details</button>
+      <div class="menu-separator" role="separator"></div>
+      <button type="button" role="menuitem" data-entity-action="isolate">Isolate in 3D</button>
+      <button type="button" role="menuitem" data-entity-action="hide">Hide in 3D</button>
+      <button type="button" role="menuitem" data-entity-action="show-all">Show all entities</button>
+      <div class="menu-separator" role="separator"></div>
+      <button type="button" role="menuitem" data-entity-action="copy-id">Copy entity ID</button>
+      <button type="button" role="menuitem" data-entity-action="copy-state">Copy current state</button>
+    </div>
+
     <div id="toast" role="status" aria-live="polite"></div>
     <div id="button-tooltip" class="button-tooltip" role="tooltip" hidden></div>
     <script type="module" src="/assets/app.js"></script>

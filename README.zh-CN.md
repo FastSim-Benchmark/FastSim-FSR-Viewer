@@ -42,7 +42,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a6` 精确依赖 `fastsim-recording-format[images]==0.3.2`。它可以读取当前的
+Viewer `0.2.0a7` 精确依赖 `fastsim-recording-format[images]==0.3.2`。它可以读取当前的
 binary 1.2 structural，以及此前的 binary 1.1 fast 和 binary 1.0 strong 文件。容器的分档校验、
 索引读取和无仿真器类型化解码都由格式包提供。Viewer 把同一个公共 `FSRReader` 交给类型化
 解码器，因此读取相机或状态时不会再构建和校验第二份索引。图像 extra 可以读取 Recorder
@@ -157,6 +157,9 @@ fsr_viewer serve run.fsr --cache-dir /mnt/fast-cache --rebuild-cache
 选定区间。播放及拖动红色播放线时，相机画面都会持续刷新；播放线位于末尾时再次播放会从
 开头重新开始。点击数据轨道上的点只会打开记录详情，不会移动播放线或区间。右侧检查器
 固定为上方 Scene、下方 State，选择实体后可以直接查看状态，不需要切换标签页。
+右键单击 Scene 实体会打开对象菜单，可以在 3D 视图中聚焦、隔离、隐藏或恢复对象；详细信息
+窗口会展示当前帧的解码状态和完整 JSON 快照，并可复制实体 ID 或状态快照。这些显示操作都
+不会修改源 FSR。
 
 工作区支持 Camera、Curves 和 Both 三种模式；Both 模式通过可拖动分隔线同时显示相机与
 数值曲线。相机和曲线使用带复选框的有界下拉菜单。每条可见时间线最多绘制 100 个自适应
@@ -324,8 +327,9 @@ Viewer 会把已经按档位校验的公共 `FSRReader` 直接交给类型化解
 
 ## 当前发布状态
 
-Viewer `0.2.0a6` 统一了 Scene 层级列表与 3D 画面的选择状态，从任一路径选择实体都会显示
-当前播放位置下相同的已录制几何状态，同时保留 binary 1.0/1.1 读取。当前源码与合成安全/格式纵切已经覆盖 CLI inspect、索引时间线、Gap、类型化相机/数值/
+Viewer `0.2.0a7` 新增 Scene 实体右键菜单和当前帧详细信息窗口，并统一了 Scene 层级列表与
+3D 画面的选择状态。从任一路径选择实体都会显示当前播放位置下相同的已录制几何状态，同时
+保留 binary 1.0/1.1 读取。当前源码与合成安全/格式纵切已经覆盖 CLI inspect、索引时间线、Gap、类型化相机/数值/
 控制/生命周期读取、动态标定、本地受保护服务、独立前端、Linux 文件关联和
 JSONL/CSV/PNG/MP4 导出。打包后的 JavaScript 还会在真实 Chrome 中分别针对普通相机录制
 和仅含 Gap 的录制执行纵切测试。

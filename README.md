@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a6` pins `fastsim-recording-format[images]==0.3.2`. It reads the current
+Viewer `0.2.0a7` pins `fastsim-recording-format[images]==0.3.2`. It reads the current
 binary 1.2 structural profile and the earlier binary 1.1 fast and binary 1.0 strong
 profiles. The format package owns profile-aware container validation, the indexed
 reader, and simulator-free typed decoding. The Viewer gives the typed decoder that
@@ -173,6 +173,10 @@ the interval, or drag the red playhead and press **Set In** (`I`) or **Set Out**
 camera frames continuously; replaying from the end restarts at the beginning. Selecting
 a data point opens its details without moving the playhead or interval. The right
 inspector keeps Scene above State so selecting an entity immediately exposes its state.
+Right-clicking an entity opens its object menu. From there the entity can be framed,
+isolated, hidden or restored in the 3D view; a detailed current-frame inspector exposes
+decoded records and the complete JSON snapshot, and both the entity ID and snapshot can
+be copied. These display operations never alter the source FSR.
 
 The workspace supports Camera, Curves, and Both modes. Both keeps the camera and
 numeric plots visible together with a draggable divider. Camera and curve selection
@@ -364,8 +368,9 @@ accepted as a replacement for FSR validation.
 
 ## Current release status
 
-Viewer `0.2.0a6` keeps Scene-hierarchy and 3D-canvas selection synchronized, so either
-interaction shows the same recorded geometry state at the current cursor position. It
+Viewer `0.2.0a7` adds the Scene entity context menu and detailed current-frame inspector,
+while keeping Scene-hierarchy and 3D-canvas selection synchronized. Either interaction
+shows the same recorded geometry state at the current cursor position. It
 retains binary 1.0/1.1 reads. The source implementation and synthetic
 security/format vertical cover CLI inspect,
 indexed timelines, gaps, typed camera/numeric/control/lifecycle reads, dynamic camera

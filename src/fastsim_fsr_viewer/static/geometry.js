@@ -60,6 +60,8 @@ export class GeometryWorkspace {
     this.currentFrame = null;
     this.selectedGeometryId = null;
     this.selectedEntityId = null;
+    this.hiddenEntityIds = new Set();
+    this.isolatedEntityId = null;
     this.onCatalog = typeof onCatalog === "function" ? onCatalog : () => {};
     this.onSelect = typeof onSelect === "function" ? onSelect : () => {};
     this.onSelectionState = typeof onSelectionState === "function" ? onSelectionState : () => {};
@@ -255,10 +257,14 @@ export class GeometryWorkspace {
   }
 
   fit() {
-    if (!this.renderables.length) return;
+    this.frameRenderables(this.renderables.filter(({ entry }) => this.isVisible(entry)));
+  }
+
+  frameRenderables(renderables, minDistance = 1) {
+    if (!renderables.length) return false;
     const low = [Infinity, Infinity, Infinity],
       high = [-Infinity, -Infinity, -Infinity];
-    this.renderables.forEach(({ entry, mesh, localMatrix }) => {
+    renderables.forEach(({ entry, mesh, localMatrix }) => {
       const pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose,
         model = multiply(poseMatrix(pose, entry.scale_xyz || [1, 1, 1]), localMatrix),
         vertices = mesh.vertices,
@@ -271,10 +277,63 @@ export class GeometryWorkspace {
         }
       }
     });
-    if (!low.every(Number.isFinite)) return;
+    if (!low.every(Number.isFinite)) return false;
     this.target = low.map((value, axis) => (value + high[axis]) * 0.5);
-    this.distance = Math.max(1, Math.hypot(...high.map((value, axis) => value - low[axis])) * 1.25);
+    this.distance = Math.max(minDistance, Math.hypot(...high.map((value, axis) => value - low[axis])) * 1.25);
     this.draw();
+    return true;
+  }
+
+  focusEntity(entityId) {
+    const renderables = this.renderables.filter(({ entry }) => entry.entity_id === entityId);
+    if (!renderables.length) return false;
+    this.hiddenEntityIds.delete(entityId);
+    this.isolatedEntityId = null;
+    this.selectEntity(entityId);
+    return this.frameRenderables(renderables, 0.08);
+  }
+
+  isolateEntity(entityId) {
+    if (!this.renderables.some(({ entry }) => entry.entity_id === entityId)) return false;
+    this.hiddenEntityIds.delete(entityId);
+    this.isolatedEntityId = entityId;
+    this.draw();
+    return true;
+  }
+
+  hideEntity(entityId) {
+    if (!this.renderables.some(({ entry }) => entry.entity_id === entityId)) return false;
+    if (this.isolatedEntityId === entityId) this.isolatedEntityId = null;
+    this.hiddenEntityIds.add(entityId);
+    this.draw();
+    return true;
+  }
+
+  showEntity(entityId) {
+    if (!this.renderables.some(({ entry }) => entry.entity_id === entityId)) return false;
+    this.hiddenEntityIds.delete(entityId);
+    this.draw();
+    return true;
+  }
+
+  showAllEntities() {
+    this.hiddenEntityIds.clear();
+    this.isolatedEntityId = null;
+    this.draw();
+  }
+
+  isVisible(entry) {
+    const entityId = entry.entity_id;
+    return !this.hiddenEntityIds.has(entityId) && (!this.isolatedEntityId || entityId === this.isolatedEntityId);
+  }
+
+  visibilityState(entityId) {
+    return {
+      available: this.renderables.some(({ entry }) => entry.entity_id === entityId),
+      hidden: this.hiddenEntityIds.has(entityId),
+      isolated: this.isolatedEntityId === entityId,
+      filtered: this.hiddenEntityIds.size > 0 || Boolean(this.isolatedEntityId),
+    };
   }
 
   resize() {
@@ -300,6 +359,7 @@ export class GeometryWorkspace {
     const viewProjection = this.viewProjection();
     gl.uniformMatrix4fv(this.locations.viewProjection, false, viewProjection);
     this.renderables.forEach(({ color, entry, localMatrix, mesh }) => {
+      if (!this.isVisible(entry)) return;
       const pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose,
         model = multiply(poseMatrix(pose, entry.scale_xyz || [1, 1, 1]), localMatrix);
       gl.uniformMatrix4fv(this.locations.model, false, model);
@@ -360,6 +420,7 @@ export class GeometryWorkspace {
     gl.useProgram(this.pickProgram);
     gl.uniformMatrix4fv(this.pickLocations.viewProjection, false, this.viewProjection());
     this.renderables.forEach(({ entry, localMatrix, mesh, pickId }) => {
+      if (!this.isVisible(entry)) return;
       const pose = this.transforms.get(entry.geometry_id) || entry.initial_world_pose,
         model = multiply(poseMatrix(pose, entry.scale_xyz || [1, 1, 1]), localMatrix);
       gl.uniformMatrix4fv(this.pickLocations.model, false, model);
