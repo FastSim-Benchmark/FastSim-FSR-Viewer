@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a7` pins `fastsim-recording-format[images]==0.3.2`. It reads the current
+Viewer `0.2.0a8` pins `fastsim-recording-format[images]==0.3.3`. It reads the current
 binary 1.2 structural profile and the earlier binary 1.1 fast and binary 1.0 strong
 profiles. The format package owns profile-aware container validation, the indexed
 reader, and simulator-free typed decoding. The Viewer gives the typed decoder that
@@ -368,7 +368,7 @@ accepted as a replacement for FSR validation.
 
 ## Current release status
 
-Viewer `0.2.0a7` adds the Scene entity context menu and detailed current-frame inspector,
+Viewer `0.2.0a8` adds the Scene entity context menu and detailed current-frame inspector,
 while keeping Scene-hierarchy and 3D-canvas selection synchronized. Either interaction
 shows the same recorded geometry state at the current cursor position. It
 retains binary 1.0/1.1 reads. The source implementation and synthetic

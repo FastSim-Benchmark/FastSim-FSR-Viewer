@@ -17,7 +17,7 @@ def test_cli_version_help_and_json_inspect(tmp_path: Path, capsys) -> None:
     with pytest.raises(SystemExit) as version_exit:
         main(["--version"])
     assert version_exit.value.code == 0
-    assert capsys.readouterr().out.strip() == "fsr_viewer 0.2.0a7"
+    assert capsys.readouterr().out.strip() == "fsr_viewer 0.2.0a8"
     with pytest.raises(SystemExit) as help_exit:
         main(["--help"])
     assert help_exit.value.code == 0
