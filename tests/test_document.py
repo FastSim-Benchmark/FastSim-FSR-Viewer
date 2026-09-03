@@ -18,7 +18,10 @@ from fastsim_fsr_viewer.document import (
     _decimate_comparison_samples,
     _decode_embedded_numeric,
     _joint_axis,
+    _joint_position_observation_field,
+    _joint_position_observation_unit,
     _observation_axis_label,
+    _observation_semantic,
 )
 
 from ._fixture import (
@@ -305,6 +308,44 @@ def test_manifest_axis_lookup_is_dynamic_for_multiple_non_panda_robots() -> None
     assert _joint_axis(manifest, "robots.alpha", "alpha_shoulder") == (0, "rad")
     assert _joint_axis(manifest, "robots.beta", "beta_wrist") == (0, "rad")
     assert _observation_axis_label("robot.joint_position", 0, manifest["control_targets"]) == "alpha_shoulder"
+
+
+def test_per_axis_joint_observation_is_exposed_with_its_control_axis() -> None:
+    descriptor = {
+        "entity_id": "robots.g2",
+        "key": "robot.joint_position.idx61_arm_r_joint1",
+        "provenance": {"joint_name": "idx61_arm_r_joint1"},
+    }
+    manifest = {"observations": [descriptor]}
+
+    assert _observation_semantic(descriptor["key"]) == "robot.joint_position"
+    assert (
+        _observation_axis_label(descriptor["key"], 0, (), descriptor=descriptor)
+        == "idx61_arm_r_joint1"
+    )
+    assert _joint_position_observation_field(
+        manifest,
+        "robots.g2",
+        "idx61_arm_r_joint1",
+        aggregate_component=12,
+    ) == "observation:robot.joint_position.idx61_arm_r_joint1:0"
+    descriptor["unit"] = "rad"
+    assert _joint_position_observation_unit(manifest, "robots.g2", "idx61_arm_r_joint1") == "rad"
+
+
+def test_joint_observation_field_keeps_aggregate_layout_compatibility() -> None:
+    manifest = {
+        "observations": [
+            {"entity_id": "robots.arm", "key": "robot.joint_position"},
+        ]
+    }
+
+    assert _joint_position_observation_field(
+        manifest,
+        "robots.arm",
+        "wrist",
+        aggregate_component=2,
+    ) == "observation:robot.joint_position:2"
 
 
 def test_camera_frame_and_dynamic_record_level_calibration(tmp_path: Path) -> None:

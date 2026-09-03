@@ -521,16 +521,20 @@ class FSRDocument:
             if not 1 <= dimensions <= 64:
                 continue
             for component in range(dimensions):
+                label = _observation_axis_label(key, component, controls, descriptor=descriptor)
+                semantic = _observation_semantic(key)
                 semantic_series.append(
                     {
                         "stream_id": "observations.numeric",
                         "field": f"observation:{key}:{component}",
-                        "label": _observation_axis_label(key, component, controls),
+                        "label": label,
                         "path": f"{entity_id}.{key}",
                         "entity_id": entity_id,
                         "unit": descriptor.get("unit"),
                         "kind": "observation",
                         "component": component,
+                        "semantic": semantic,
+                        "axis": label if semantic == "robot.joint_position" else None,
                     }
                 )
         return {
@@ -1021,23 +1025,35 @@ class FSRDocument:
     ) -> dict[str, Any]:
         """Align actual joint position to the applied target with zero-order hold."""
 
-        axis_index, unit = _joint_axis(self._reader.manifest, entity_id, axis)
-        if axis_index is None or unit != "rad":
-            raise ViewerInputError("joint comparison requires a declared radian control axis")
+        axis_index, control_unit = _joint_axis(self._reader.manifest, entity_id, axis)
+        measured_field = _joint_position_observation_field(
+            self._reader.manifest,
+            entity_id,
+            axis,
+            aggregate_component=axis_index,
+        )
+        if measured_field is None:
+            raise ViewerInputError("joint comparison requires a matching joint-position observation")
+        observation_unit = _joint_position_observation_unit(self._reader.manifest, entity_id, axis)
+        unit = control_unit or observation_unit
         measured = self.numeric_series(
             "observations.numeric",
-            field=f"observation:robot.joint_position:{axis_index}",
+            field=measured_field,
             query=query,
             limit=limit,
             pixels=None,
         )["samples"]
-        target = self.numeric_series(
-            "control.applied",
-            field=f"control-applied:{entity_id}:{axis}",
-            query=query,
-            limit=limit,
-            pixels=None,
-        )["samples"]
+        target = (
+            self.numeric_series(
+                "control.applied",
+                field=f"control-applied:{entity_id}:{axis}",
+                query=query,
+                limit=limit,
+                pixels=None,
+            )["samples"]
+            if axis_index is not None
+            else []
+        )
         target_index = 0
         current_target: float | None = None
         aligned: list[dict[str, Any]] = []
@@ -1717,7 +1733,19 @@ def _entity_label(entity_id: str) -> str:
     return entity_id.rsplit(".", 1)[-1].replace("-", " ").replace("_", " ").title()
 
 
-def _observation_axis_label(key: str, component: int, controls: Sequence[Mapping[str, Any]]) -> str:
+def _observation_axis_label(
+    key: str,
+    component: int,
+    controls: Sequence[Mapping[str, Any]],
+    *,
+    descriptor: Mapping[str, Any] | None = None,
+) -> str:
+    if key.startswith("robot.joint_position.") or key.startswith("robot.joint_velocity."):
+        provenance = descriptor.get("provenance") if isinstance(descriptor, Mapping) else None
+        joint_name = provenance.get("joint_name") if isinstance(provenance, Mapping) else None
+        if isinstance(joint_name, str) and joint_name:
+            return joint_name
+        return key.rsplit(".", 1)[-1]
     if key in {"robot.joint_position", "robot.joint_velocity"}:
         axes: list[str] = []
         for target in controls:
@@ -1729,6 +1757,57 @@ def _observation_axis_label(key: str, component: int, controls: Sequence[Mapping
         if component < len(axes):
             return axes[component]
     return f"{key}[{component}]"
+
+
+def _observation_semantic(key: str) -> str | None:
+    for semantic in ("robot.joint_position", "robot.joint_velocity"):
+        if key == semantic or key.startswith(f"{semantic}."):
+            return semantic
+    return None
+
+
+def _joint_position_observation_field(
+    manifest: Mapping[str, Any],
+    entity_id: str,
+    axis: str,
+    *,
+    aggregate_component: int | None,
+) -> str | None:
+    """Resolve aggregate and per-axis joint-position observation layouts."""
+
+    aggregate: str | None = None
+    for descriptor in _manifest_mappings(manifest.get("observations")):
+        if descriptor.get("entity_id") != entity_id:
+            continue
+        key = descriptor.get("key")
+        if key == "robot.joint_position":
+            if aggregate_component is not None:
+                aggregate = f"observation:{key}:{aggregate_component}"
+            continue
+        if not isinstance(key, str) or not key.startswith("robot.joint_position."):
+            continue
+        provenance = descriptor.get("provenance")
+        joint_name = provenance.get("joint_name") if isinstance(provenance, Mapping) else None
+        if joint_name == axis or (not isinstance(joint_name, str) and key.rsplit(".", 1)[-1] == axis):
+            return f"observation:{key}:0"
+    return aggregate
+
+
+def _joint_position_observation_unit(
+    manifest: Mapping[str, Any], entity_id: str, axis: str
+) -> str | None:
+    for descriptor in _manifest_mappings(manifest.get("observations")):
+        if descriptor.get("entity_id") != entity_id:
+            continue
+        key = descriptor.get("key")
+        if not isinstance(key, str) or not key.startswith("robot.joint_position."):
+            continue
+        provenance = descriptor.get("provenance")
+        joint_name = provenance.get("joint_name") if isinstance(provenance, Mapping) else None
+        if joint_name == axis or (not isinstance(joint_name, str) and key.rsplit(".", 1)[-1] == axis):
+            unit = descriptor.get("unit")
+            return unit if isinstance(unit, str) else None
+    return None
 
 
 def _embedded_observation_items(decoded: object, entity_id: str) -> list[dict[str, Any]]:
