@@ -566,13 +566,14 @@ class FSRDocument:
         values: list[dict[str, Any]] = []
         for stream_id in matching[:limit]:
             with self._typed_lock:
-                record = self._ensure_typed_reader_locked().seek(
+                ref = self._reader.seek(
                     stream_id,
                     generation=generation,
                     tick=tick,
                     mode="at_or_before",
                 )
-            if record is not None:
+            if ref is not None and ref.generation == generation:
+                record = self._decode_ref(ref)
                 values.append({"stream_id": stream_id, "record": self._offline_json(record, include_binary=False)})
         if len(values) < limit:
             values.extend(
@@ -1124,7 +1125,7 @@ class FSRDocument:
             ref = self._reader.seek(
                 stream_id, generation=generation, tick=tick, sim_time_s=sim_time_s, mode=cast(Any, mode)
             )
-        if ref is None:
+        if ref is None or ref.generation != generation:
             raise KeyError((camera, generation, tick, sim_time_s))
         codec_settings = {"compression_level": compression_level}
         cache = self._frame_cache if compression_level == 1 else None
