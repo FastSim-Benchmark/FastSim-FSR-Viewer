@@ -1099,11 +1099,24 @@ class FSRDocument:
             raise ViewerLimitError("current-value stream count is outside Viewer bounds")
         values: dict[str, object] = {}
         for stream_id in dict.fromkeys(stream_ids):
-            records = self.decoded_range(stream_id, query=query, limit=1)
-            if not records:
+            if stream_id not in self._streams:
+                raise KeyError(stream_id)
+            with self._index_lock:
+                refs = self._reader.records(stream_id)
+                # Each stream is ordered by sequence and generation-local clocks.
+                # Find the inclusive range end without copying or decoding its history.
+                low, high = 0, len(refs)
+                while low < high:
+                    middle = (low + high) // 2
+                    if _past_query(refs[middle], query):
+                        high = middle
+                    else:
+                        low = middle + 1
+                ref = refs[low - 1] if low else None
+            if ref is None or not query.contains(ref.generation, ref.tick, ref.sim_time_s, ref.record_sequence):
                 values[stream_id] = None
                 continue
-            decoded: object = records[-1].decoded
+            decoded: object = self._decode_ref(ref).decoded
             if isinstance(decoded, NumericFrame):
                 decoded = decoded.values
             values[stream_id] = to_json_value(decoded)
