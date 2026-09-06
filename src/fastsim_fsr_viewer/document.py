@@ -24,6 +24,7 @@ from typing import Any, BinaryIO, Concatenate, ParamSpec, Protocol, TypeVar, cas
 from fastsim_recording_format import (
     DecodedRecord,
     FSRError,
+    FSRGeometryTransformSnapshot,
     FSRReader,
     FSRRenderStateFrame,
     FSRTypedReader,
@@ -275,7 +276,7 @@ class FSRDocument:
 
     @_leased
     def geometry_frame(self, *, generation: int, tick: int) -> dict[str, Any]:
-        """Return initial poses with the nearest recorded dynamic transform overlay."""
+        """Overlay the last actual geometry sample in this generation, retaining its clock."""
 
         self._require_open()
         if _GEOMETRY_INDEX_ASSET_ID not in self._assets:
@@ -295,19 +296,7 @@ class FSRDocument:
                         "orientation_xyzw": to_json_value(pose.get("quat_xyzw")),
                         "position_m": to_json_value(pose.get("xyz_m")),
                     }
-        snapshot = None
-        if "render.state" in self._streams:
-            with self._index_lock:
-                ref = self._reader.seek(
-                    "render.state",
-                    generation=generation,
-                    tick=tick,
-                    mode="at_or_before",
-                )
-            if ref is not None:
-                decoded = self._decode_ref(ref).decoded
-                if isinstance(decoded, FSRRenderStateFrame):
-                    snapshot = decoded.geometry_transforms
+        snapshot = self._geometry_snapshot_at_or_before(generation, tick)
         if snapshot is not None:
             for item in snapshot.transforms:
                 transforms[item.geometry_id] = {
@@ -330,6 +319,32 @@ class FSRDocument:
                 else snapshot.world_frame_id
             ),
         }
+
+    def _geometry_snapshot_at_or_before(self, generation: int, tick: int) -> FSRGeometryTransformSnapshot | None:
+        if "render.state" not in self._streams:
+            return None
+        # Reuse the validated immutable index; decode only a bounded backwards
+        # window. Render-only callbacks must not erase the last geometry sample.
+        with self._index_lock:
+            refs = self._reader.records("render.state")
+            index = _last_at_or_before(refs, generation, tick)
+            inspected = 0
+            while index >= 0:
+                ref = refs[index]
+                if ref.generation != generation:
+                    break
+                if inspected >= self._limits.max_decode_records:
+                    raise ViewerLimitError("geometry snapshot search exceeded its bounded record window")
+                decoded = self._decode_ref(ref).decoded
+                inspected += 1
+                if isinstance(decoded, FSRRenderStateFrame) and decoded.geometry_transforms is not None:
+                    snapshot = decoded.geometry_transforms
+                    # An asynchronous service may sample after its callback's
+                    # envelope tick. Respect the geometry's actual source clock.
+                    if snapshot.generation == generation and snapshot.sim_tick <= tick:
+                        return snapshot
+                index -= 1
+        return None
 
     def _geometry_index(self) -> dict[str, Any]:
         cached = self._geometry_index_cache
