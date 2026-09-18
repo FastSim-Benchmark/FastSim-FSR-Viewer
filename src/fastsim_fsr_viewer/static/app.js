@@ -2233,7 +2233,7 @@ function renderCurvePicker() {
         item.kind === "observation" &&
         item.entity_id === entity &&
         state.selected.has(item.stream_id) &&
-        item.path?.endsWith("robot.joint_position"),
+        item.semantic === "robot.joint_position",
     );
   const available = new Set(candidates.map((item) => item.field));
   state.selectedAxes = new Set(
@@ -2302,7 +2302,7 @@ async function refreshCurves() {
     const results = await Promise.all(
       joints.map((joint) =>
         getJSON(
-          `/api/v1/joint-comparison?${new URLSearchParams({ entity: joint.entity_id, axis: joint.label, limit: "100000", pixels: String(pixels) })}`,
+          `/api/v1/joint-comparison?${new URLSearchParams({ entity: joint.entity_id, axis: joint.axis || joint.label, limit: "100000", pixels: String(pixels) })}`,
         ),
       ),
     );
