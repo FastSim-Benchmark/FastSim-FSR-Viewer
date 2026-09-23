@@ -542,25 +542,35 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/v1/frame":
+            image_format = _optional(values, "format") or "native"
+            if image_format not in {"native", "png"}:
+                raise ValueError("frame format must be native or png")
             png, metadata = document.camera_frame(
                 _required(values, "camera"),
                 generation=_integer(values, "generation", None, 0),
                 tick=_optional_integer(values, "tick", 0),
                 sim_time_s=_optional_float(values, "time", 0.0),
                 mode=_optional(values, "mode") or "at_or_before",
+                native_encoding=image_format == "native",
+                max_width=_optional_integer(values, "max_width", 1),
+                jpeg_quality=_integer(values, "jpeg_quality", 75, 1),
             )
+            encoding_tag = metadata.get("encoding_tag", "-jpeg" if metadata.get("content_type") == "image/jpeg" else "")
             frame_headers = {
                 "X-FSR-Record-Sequence": str(metadata["record_sequence"]),
                 "X-FSR-Generation": str(metadata["generation"]),
                 "X-FSR-Tick": str(metadata["tick"]),
-                "ETag": f'"fsr-frame-{metadata["record_sequence"]}"',
+                "ETag": f'"fsr-frame-{metadata["record_sequence"]}{encoding_tag}"',
             }
+            if "width" in metadata:
+                frame_headers["X-FSR-Image-Width"] = str(metadata["width"])
+                frame_headers["X-FSR-Image-Height"] = str(metadata["height"])
             if metadata.get("sim_time_s") is not None:
                 frame_headers["X-FSR-Sim-Time"] = str(metadata["sim_time_s"])
             self._bytes(
                 HTTPStatus.OK,
                 png,
-                "image/png",
+                metadata.get("content_type", "image/png"),
                 extra_headers=frame_headers,
                 cache="private, max-age=31536000, immutable",
             )
@@ -582,13 +592,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             suffix = path.removeprefix("/api/v1/export-jobs/")
             if suffix.endswith("/download"):
                 job_id = suffix.removesuffix("/download").strip("/")
-                response_limit = min(
-                    self.server.document.limits.max_export_bytes,
-                    self.server.document.limits.max_http_response_bytes,
-                )
+                response_limit = self.server.document.limits.max_export_bytes
                 with self.server.jobs.completed_file(job_id) as (export_port, size, content_type, filename):
                     if size > response_limit:
-                        raise ViewerLimitError("export job exceeds the configured HTTP response limit")
+                        raise ViewerLimitError("export job exceeds the configured export byte limit")
                     self._stream(
                         HTTPStatus.OK,
                         export_port,

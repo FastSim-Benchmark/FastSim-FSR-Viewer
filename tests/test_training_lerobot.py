@@ -202,7 +202,7 @@ def test_export_lerobot_v3_writes_native_layout_and_lazy_video(tmp_path: Path, m
     assert video.stat().st_size > 0
     assert len(_FakeProjection.calls) == 2
     frame_growth_bound = 4 * 4 * 3 * 2 + lerobot._VIDEO_FRAME_OVERHEAD_BYTES
-    assert growth_admissions.count(frame_growth_bound) == 3
+    assert growth_admissions.count(frame_growth_bound) == 1  # One tree scan; later frames use incremental size.
     assert len(ffmpeg_commands) == 1
     assert "-fs" in ffmpeg_commands[0]
     assert ffmpeg_commands[0][ffmpeg_commands[0].index("-frames:v") + 1] == "2"
@@ -573,3 +573,65 @@ def test_export_lerobot_v3_rejects_nonempty_destination(tmp_path: Path) -> None:
     with pytest.raises(ViewerInputError, match="not empty"):
         export_lerobot_v3(object(), _dataset(), output)
     assert (output / "keep.txt").read_text(encoding="utf-8") == "user data"
+
+
+def test_video_reuses_one_decoded_frame_for_adjacent_held_camera(tmp_path: Path, monkeypatch) -> None:
+    from fastsim_fsr_viewer.training import lerobot
+    dataset = _long_dataset((3,))
+    camera = CameraDescriptor('front', 'cameras.front.rgb', 4, 4, 'srgb')
+    ref = CameraFrameRef('front', camera.stream_id, 1, 0, 0.0, 1)
+    episode = replace(dataset.episodes[0], steps=tuple(replace(s, camera_frames=(ref,)) for s in dataset.episodes[0].steps))
+    dataset = replace(dataset, cameras=(camera,), episodes=(episode,))
+    monkeypatch.setattr(lerobot, 'EpisodeProjection', _FakeProjection)
+    lerobot.export_lerobot_v3(object(), dataset, tmp_path / 'held',
+                            runtime=TrainingExportRuntime(max_bytes=1 << 20))
+    assert _FakeProjection.calls == [ref]
+
+
+def test_parallel_camera_failure_cancels_other_encoders_and_shares_byte_cap(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    from fastsim_fsr_viewer.training import lerobot
+    dataset = _dataset()
+    cameras = tuple(replace(dataset.cameras[0], camera_name=name) for name in ('a', 'b', 'c'))
+    barrier = threading.Barrier(3)
+    cancelled = []
+    limits = []
+    threads = []
+    monkeypatch.setattr(lerobot, 'EpisodeProjection', _FakeProjection)
+    def encode(decoder, episodes, camera, path, **kwargs):
+        child = kwargs['runtime']
+        limits.append(child.max_bytes)
+        threads.append(kwargs['encoder_threads'])
+        barrier.wait(timeout=5)
+        if camera.camera_name == 'a':
+            raise RuntimeError('encoder failed')
+        for _ in range(1000):
+            if child.cancelled():
+                cancelled.append(camera.camera_name)
+                child.checkpoint()
+            time.sleep(.001)
+        raise AssertionError('peer failure did not cancel encoder')
+    monkeypatch.setattr(lerobot, '_write_camera_video', encode)
+    with pytest.raises((RuntimeError, ViewerExportError)):
+        lerobot._write_camera_videos(object(), dataset, cameras, {c.camera_name: c.camera_name for c in cameras},
+                                     tmp_path, fps=30, crf=18, runtime=TrainingExportRuntime(max_bytes=65536))
+    assert sorted(cancelled) == ['b', 'c']
+    assert limits == [65536] * 3 and threads == [4] * 3
+
+
+def test_parallel_camera_budget_enforces_sum_of_all_outputs(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    from fastsim_fsr_viewer.training import lerobot
+    dataset = _dataset()
+    cameras = tuple(replace(dataset.cameras[0], camera_name=name) for name in ('a', 'b', 'c'))
+    barrier = threading.Barrier(3)
+    monkeypatch.setattr(lerobot, 'EpisodeProjection', _FakeProjection)
+    def encode(decoder, episodes, camera, path, **kwargs):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'x' * 40)
+        barrier.wait(timeout=5)
+        kwargs['shared_budget'](0)
+    monkeypatch.setattr(lerobot, '_write_camera_video', encode)
+    with pytest.raises(ViewerLimitError):
+        lerobot._write_camera_videos(object(), dataset, cameras, {c.camera_name: c.camera_name for c in cameras},
+                                     tmp_path, fps=30, crf=18, runtime=TrainingExportRuntime(max_bytes=100))

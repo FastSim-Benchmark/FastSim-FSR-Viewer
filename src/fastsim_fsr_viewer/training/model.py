@@ -73,7 +73,7 @@ class TrainingStep:
 
 @dataclass(frozen=True, slots=True)
 class TrainingEpisode:
-    """One reset generation projected as an independent episode."""
+    """One reset generation or contiguous retained source interval as an episode."""
 
     episode_index: int
     episode_id: str

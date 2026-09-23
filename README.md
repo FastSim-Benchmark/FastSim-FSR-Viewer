@@ -423,3 +423,60 @@ The following remain release gates rather than completed claims:
 
 Those gates do not require changes to the FSR format. Two-FSR comparison is reserved
 for a later compatible release.
+
+### Retained source intervals in replay recordings
+
+Merged replay recordings may declare `manifest.source_data` with schema
+`fastsim-replay-source-data/1`, mode `retained_frames`, and half-open `segments`
+(`generation`, `start_tick`, `end_tick_exclusive`; optional source timestamp bounds).
+Training projection creates a separate episode for each contiguous retained interval.
+Observation, applied-action and camera hold never cross removed source time. Original
+source generation/tick values are preserved; per-segment episode IDs are unique.
+
+Training states require the canonical `observations.numeric` stream and matching
+manifest joint-position descriptors. Actions come only from `control.applied`, not
+`control.authored`, `control.results`, or non-temporal context assets. Missing applied
+actions remain invalid; use LeRobot option `invalid_action_policy: reject` when actual
+applied actions are required. Every selected camera must cover each exported observation,
+and every episode must contain at least two observations for a causal transition.
+For this versioned retained-source mode, per-axis observations may describe a subset
+of the source control targets. Projection preserves the original joint names, units
+and non-contiguous joint-index provenance; unrecorded joints are not added as zero
+state. The default LeRobot `bootstrap-hold` policy exports missing-action placeholders
+with `fastsim.action_valid=false`; these values are not actual applied actions. Strict
+`reject` remains available when every exported axis must have actual control evidence.
+
+Session adapters that pool documents may expose `borrow_fsr_document()` for training
+projection. It must return an actual validated `FSRDocument` and reject use after the
+lease closes. The owning service must drain asynchronous exports before releasing the
+lease; borrowing does not transfer ownership or close the underlying document.
+
+With `source_data.timeline: compact`, record envelopes define the output playback
+clock and native payload clocks remain source provenance (`payload_clock: source`).
+Every `segments` element remains an episode boundary even when output intervals touch;
+`source_segments` and each segment's source bounds retain the original selection.
+Geometry preview also presents envelope time for this explicit compact contract.
+
+Asynchronous export jobs write artifacts to disk and stream downloads under
+`max_export_bytes` (512 MiB by default). `max_http_response_bytes` (128 MiB by default)
+still bounds ordinary buffered and synchronous responses. Training input and encoder
+working-memory bounds are independent; a larger artifact allowance does not increase
+them.
+
+Interactive HTTP frame previews accept `max_width=640` (1–4096, no upscaling) and
+optional `jpeg_quality=75` (1–95), returning a proportional JPEG preview and
+`X-FSR-Image-Width/Height`. The per-document preview LRU is bounded to 256 frames
+and 16 MiB, keyed by record sequence, requested width and quality; it does not hash
+the whole recording. Without a preview width, JPEG recordings return native JPEG
+for playback; `format=png` explicitly retains PNG output. Training exports retain
+the original image dimensions.
+
+LeRobot camera encoding uses at most three workers with four FFmpeg threads each,
+retaining preset fast, CRF18, GOP2 and existing output dimensions. A shared artifact
+budget and cancellation signal apply across workers; no failed/oversized result is
+published. Adjacent references to one held camera frame reuse its decoded pixels.
+
+Sized JPEG previews use header-validated Pillow draft decoding at the requested
+resolution. Payload reads remain serialized on the pinned file handle, while
+image processing runs outside that lock; full-size typed image decoding and the
+training export path remain unchanged.

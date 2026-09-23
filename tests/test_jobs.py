@@ -255,7 +255,7 @@ def test_http_job_fails_before_publication_when_artifact_is_not_downloadable(
 ) -> None:
     document = FSRDocument.open(
         write_fixture(tmp_path / "source.fsr"),
-        limits=ViewerLimits(max_export_bytes=1_024, max_http_response_bytes=8),
+        limits=ViewerLimits(max_export_bytes=8, max_http_response_bytes=1_024),
     )
     jobs = ExportJobs(document)
 
@@ -273,7 +273,7 @@ def test_http_job_fails_before_publication_when_artifact_is_not_downloadable(
             time.sleep(0.01)
         assert state["status"] == "failed"
         assert state["download_ready"] is False
-        assert "HTTP-download byte limit" in state["error"]
+        assert "export byte limit" in state["error"]
         with pytest.raises(ValueError, match="not completed"), jobs.completed_file(submitted["id"]):
             pass
     finally:

@@ -18,7 +18,7 @@ const ROW_H = 38,
   FRAME_CACHE_BYTES = 64 * 1024 * 1024,
   BLOB_CACHE_BYTES = 32 * 1024 * 1024,
   FRAME_PREFETCH_COUNT = 8,
-  FRAME_PREFETCH_CONCURRENCY = 2,
+  FRAME_PREFETCH_CONCURRENCY = 6,
   PLAYBACK_PREBUFFER_FRAMES = 4,
   TIMELINE_POINTS_PER_STREAM = 100,
   MIN_VISIBLE_TIMELINE_FRAMES = 100,
@@ -1838,6 +1838,14 @@ function pointerUp(event) {
   updateSelectionReadouts();
   drawTimeline();
 }
+function previewMaxWidth(camera) {
+  if (state.visibleCameras.size <= 1) return 0; // Single-camera view keeps original pixels.
+  const root = $("camera-grid"),
+    tile = [...root.querySelectorAll(".camera-tile")].find((item) => item.dataset.camera === camera),
+    width = tile?.clientWidth || root.clientWidth / Math.min(3, state.visibleCameras.size);
+  return width > 0 && width <= 320 ? 320 : 640;
+}
+
 function frameWorkForItem(item) {
   const cameras = [...state.visibleCameras]
     .slice(0, 9)
@@ -1846,13 +1854,13 @@ function frameWorkForItem(item) {
         state.cameras.find((value) => value.camera === camera),
         item,
       );
-      return clock ? { camera, ...clock } : null;
+      return clock ? { camera, ...clock, max_width: previewMaxWidth(camera) } : null;
     })
     .filter(Boolean);
   return {
     cameras,
     signature: cameras
-      .map(({ camera, generation, tick }) => `${camera}/${generation ?? "-"}/${tick ?? "-"}`)
+      .map(frameKey)
       .join("|"),
   };
 }
@@ -1866,6 +1874,10 @@ function frameWork() {
 }
 
 function requestFrames() {
+  if (state.dragging?.mode === "cursor") {
+    state.prefetchQueue = [];
+    state.prefetchQueued.clear();
+  }
   const scheduler = state.frameScheduler,
     work = frameWork();
   // The pending slot is a value, not a queue. In particular A → B → A must
@@ -1915,7 +1927,6 @@ async function renderFrameWork(work) {
   );
   if (
     !state.playing &&
-    state.dragging?.mode !== "cursor" &&
     state.frameScheduler.pending &&
     state.frameScheduler.pending.signature !== work.signature
   )
@@ -1923,14 +1934,13 @@ async function renderFrameWork(work) {
   await new Promise((resolve) => requestAnimationFrame(resolve));
   if (
     !state.playing &&
-    state.dragging?.mode !== "cursor" &&
     state.frameScheduler.pending &&
     state.frameScheduler.pending.signature !== work.signature
   )
     return false;
   results.forEach(presentCameraFrame);
   requestAnimationFrame(fitCameraCanvases);
-  results.forEach(queueAdjacentFrames);
+  if (state.dragging?.mode !== "cursor") queueAdjacentFrames(results);
   return results.every((result) => result.bitmap);
 }
 
@@ -1992,8 +2002,8 @@ function ensureCameraLayout(cameras) {
   root.style.setProperty("--camera-rows", String(rows));
 }
 
-function frameKey({ camera, generation, tick }) {
-  return `${camera}/${generation}/${tick}`;
+function frameKey({ camera, generation, tick, max_width = 0 }) {
+  return `${camera}/${generation}/${tick}/${max_width}`;
 }
 function touchCache(cache, key) {
   const value = cache.get(key);
@@ -2021,9 +2031,9 @@ function trimBlobCache() {
     state.blobCacheBytes -= entry.bytes;
   }
 }
-function scheduleFrameFetch(task, priority) {
+function scheduleFrameFetch(task, priority, key) {
   return new Promise((resolve, reject) => {
-    const job = { task, resolve, reject };
+    const job = { task, resolve, reject, key };
     priority ? state.frameFetchQueue.unshift(job) : state.frameFetchQueue.push(job);
     pumpFrameFetches();
   });
@@ -2054,7 +2064,14 @@ async function loadFrameBitmap(clock, priority = true) {
     state.cacheHits += 1;
     return cached.bitmap;
   }
-  if (state.framePromises.has(key)) return state.framePromises.get(key);
+  if (state.framePromises.has(key)) {
+    // A displayed frame must not remain behind speculative fetches after a seek.
+    if (priority) {
+      const index = state.frameFetchQueue.findIndex((job) => job.key === key);
+      if (index > 0) state.frameFetchQueue.unshift(state.frameFetchQueue.splice(index, 1)[0]);
+    }
+    return state.framePromises.get(key);
+  }
   const operation = (async () => {
     let blobEntry = touchCache(state.blobCache, key);
     if (!blobEntry) {
@@ -2064,12 +2081,14 @@ async function loadFrameBitmap(clock, priority = true) {
         tick: String(clock.tick),
         mode: "exact",
       });
+      if (clock.max_width) query.set("max_width", String(clock.max_width));
       const blob = await scheduleFrameFetch(
         () =>
           api(`/api/v1/frame?${query}`, { cache: "default" }).then((response) =>
             response.blob(),
           ),
         priority,
+        key,
       );
       blobEntry = { blob, bytes: blob.size };
       state.blobCache.set(key, blobEntry);
@@ -2158,25 +2177,35 @@ function presentCameraFrame(result) {
   }
 }
 
-function queueAdjacentFrames(clock) {
-  const clocks = state.cameraClocks.get(clock.camera) || [],
-    index = clocks.findIndex(
-      (item) => item.record_sequence === clock.record_sequence,
-    );
-  if (index < 0) return;
-  const count = state.visibleCameras.size > 2 ? 1 : FRAME_PREFETCH_COUNT;
-  clocks.slice(index + 1, index + 1 + count).forEach((item) => {
-    const candidate = { camera: clock.camera, ...item },
-      key = frameKey(candidate);
-    if (
-      state.cache.has(key) ||
-      state.framePromises.has(key) ||
-      state.prefetchQueued.has(key)
-    )
-      return;
-    state.prefetchQueued.add(key);
-    state.prefetchQueue.push(candidate);
-  });
+function queueAdjacentFrames(results) {
+  // Interleave cameras by distance so all views of the nearest frame precede
+  // farther speculative frames. Keep decoded lookahead within the bitmap LRU.
+  const valid = results.filter((result) => result.bitmap),
+    bytesPerFrame = valid.reduce((sum, result) =>
+      sum + result.bitmap.width * result.bitmap.height * 4, 0),
+    budget = Math.min(128 * 1024 * 1024,
+      Math.max(FRAME_CACHE_BYTES, state.visibleCameras.size * 40 * 1024 * 1024)),
+    count = Math.min(FRAME_PREFETCH_COUNT,
+      Math.max(1, Math.floor(budget / Math.max(1, bytesPerFrame)) - 2)),
+    groups = valid.map((clock) => {
+      const clocks = state.cameraClocks.get(clock.camera) || [],
+        index = clocks.findIndex((item) => item.record_sequence === clock.record_sequence);
+      return { camera: clock.camera, max_width: clock.max_width || 0, clocks: index < 0 ? [] : clocks.slice(index + 1, index + 1 + count) };
+    });
+  // Only the current cursor window remains queued after a seek. In-flight
+  // requests finish normally and remain deduplicated by framePromises.
+  state.prefetchQueue = [];
+  state.prefetchQueued.clear();
+  for (let offset = 0; offset < count; offset += 1) {
+    for (const group of groups) {
+      const item = group.clocks[offset];
+      if (!item) continue;
+      const candidate = { camera: group.camera, ...item, max_width: group.max_width }, key = frameKey(candidate);
+      if (state.cache.has(key) || state.framePromises.has(key) || state.prefetchQueued.has(key)) continue;
+      state.prefetchQueued.add(key);
+      state.prefetchQueue.push(candidate);
+    }
+  }
   pumpFramePrefetch();
 }
 
@@ -2683,9 +2712,7 @@ async function prebufferPlayback(values, startIndex) {
     );
   });
   await Promise.all(
-    [...clocks.values()]
-      .reverse()
-      .map((clock) => loadFrameBitmap(clock, true)),
+    [...clocks.values()].map((clock) => loadFrameBitmap(clock, false)),
   );
 }
 
@@ -2711,9 +2738,9 @@ async function runPlayback() {
   $("play").textContent = "…";
   $("play").setAttribute("aria-label", "Buffering; press to stop");
   $("camera-grid").dataset.playbackState = "buffering";
-  await prebufferPlayback(values, index);
-  if (!state.playing || token !== state.playbackToken) return;
+  // First presentation never waits for all future cameras to download/decode.
   await setCursor(values[index]);
+  prebufferPlayback(values, index + 1).catch(showError);
   if (!state.playing || token !== state.playbackToken) return;
   $("play").textContent = "❚❚";
   $("play").setAttribute("aria-label", "Pause");

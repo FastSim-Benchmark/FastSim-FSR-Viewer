@@ -78,10 +78,9 @@ class ExportJobs:
         if not math.isfinite(close_timeout_s) or close_timeout_s <= 0:
             raise ValueError("close_timeout_s must be a positive finite number")
         self._document = document
-        self._max_output_bytes = min(
-            document.limits.max_export_bytes,
-            document.limits.max_http_response_bytes,
-        )
+        # Disk-backed jobs stream their artifacts; the in-memory HTTP response
+        # bound applies to JSON and synchronous responses, not this artifact.
+        self._max_output_bytes = document.limits.max_export_bytes
         self._ttl_s = ttl_s
         self._max_jobs = max_jobs
         self._root = Path(tempfile.mkdtemp(prefix="fastsim-fsr-viewer-jobs-"))
@@ -197,7 +196,7 @@ class ExportJobs:
                     job.status, job.detail, job.finished_at = "cancelled", "cancelled", time.time()
                 return
             if staging.stat().st_size > self._max_output_bytes:
-                raise ViewerLimitError("export exceeds the configured HTTP-download byte limit")
+                raise ViewerLimitError("export exceeds the configured export byte limit")
             staging.replace(output)
             with self._lock:
                 job.status, job.detail, job.progress, job.output, job.finished_at = (

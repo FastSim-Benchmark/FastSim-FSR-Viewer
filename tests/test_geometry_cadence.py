@@ -36,11 +36,14 @@ def snapshot(generation: int, tick: int, x: float) -> FSRGeometryTransformSnapsh
 def write_case(
     path: Path,
     rows: list[tuple[int, int, FSRGeometryTransformSnapshot | None, bool]],
+    *, compact: bool = False,
 ) -> Path:
     with path.open("w+b") as port:
         writer = FSRWriter(port)
         writer.write_manifest(
-            {"schema": "fastsim-run-manifest/1", "run_id": "cadence-fixture", "plan_digest": "1" * 64}
+            {"schema": "fastsim-run-manifest/1", "run_id": "cadence-fixture", "plan_digest": "1" * 64,
+             **({"source_data": {"schema": "fastsim-replay-source-data/1", "timeline": "compact",
+                                  "payload_clock": "source"}} if compact else {})}
         )
         writer.define_schema("fastsim-render-state-frame/1", {"schema": "fastsim-render-state-frame/1"})
         writer.define_stream(
@@ -166,3 +169,12 @@ def test_geometry_search_limit_fails_explicitly_instead_of_displaying_initial_po
         document.geometry_frame(generation=1, tick=2)
     with FSRDocument.open(interleaved, limits=ViewerLimits(max_decode_records=3)) as document:
         assert document.geometry_frame(generation=1, tick=2)["sim_tick"] == 1
+
+
+def test_compact_geometry_preview_uses_output_envelope_not_source_payload(tmp_path: Path) -> None:
+    path = write_case(tmp_path / "compact-geometry.fsr",
+                      [(1, 0, snapshot(8, 2112, 12.0), True)], compact=True)
+    with FSRDocument.open(path) as document:
+        result = document.geometry_frame(generation=1, tick=0)
+    assert (result["generation"], result["sim_tick"], result["sim_time_s"]) == (1, 0, 0.0)
+    assert result["transforms"][0]["position_m"][0] == 12.0

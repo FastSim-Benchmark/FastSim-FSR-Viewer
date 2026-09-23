@@ -14,6 +14,7 @@ from fastsim_recording_format import DecodedRecord, RecordRef, RGBFrame
 from ..document import FSRDocument
 from ..errors import ViewerExportError, ViewerInputError, ViewerLimitError
 from ..model import RangeQuery
+from .document import resolve_training_document
 from .model import (
     CameraDescriptor,
     CameraFrameRef,
@@ -66,9 +67,7 @@ class EpisodeProjection:
     """Project one validated document without retaining decoded camera pixels."""
 
     def __init__(self, document: FSRDocument) -> None:
-        if not isinstance(document, FSRDocument):
-            raise TypeError("document must be an FSRDocument")
-        self._document = document
+        self._document = resolve_training_document(document)
 
     def project(
         self,
@@ -91,7 +90,8 @@ class EpisodeProjection:
 
         manifest = _mapping(self._document.manifest(), "FSR manifest")
         _check_cancelled(cancelled)
-        contract = _projection_contract(manifest)
+        segments = _retained_source_segments(manifest, maximum)
+        contract = _projection_contract(manifest, recorded_axes_only=segments is not None)
         axes = contract.axes
         if not axes:
             raise ViewerInputError("training projection requires manifest-declared joint control axes")
@@ -170,35 +170,54 @@ class EpisodeProjection:
         emitted = 0
         for generation in selected_generations:
             _check_cancelled(cancelled)
-            anchors = selected_by_generation.get(generation, ())
-            if not anchors:
+            generation_anchors = selected_by_generation.get(generation, ())
+            if not generation_anchors:
                 continue
-            steps = self._project_generation(
-                generation,
-                anchors,
-                contract,
-                observation_records.get(generation, ()),
-                control_records.get(generation, ()),
-                cameras,
-                camera_refs,
-                cancelled=cancelled,
-            )
-            # An FSR run/reset/completion boundary is a recording boundary, not a
-            # task-success or task-failure label.  Until a versioned task-terminal
-            # source is recorded, every projected episode is conservatively marked
-            # truncated and never terminal.
-            episode_truncated = True
-            episodes.append(
-                TrainingEpisode(
-                    episode_index=len(episodes),
-                    episode_id=f"{run_id}:generation-{generation}",
-                    generation=generation,
-                    steps=steps,
-                    terminal=False,
-                    truncated=episode_truncated,
+            ranges = segments.get(generation, ()) if segments is not None else ((None, None),)
+            if segments is not None and any(
+                not any(
+                    (start is None or start <= ref.tick) and (end is None or ref.tick < end)
+                    for start, end in ranges
                 )
-            )
-            emitted += len(steps)
+                for ref in generation_anchors
+            ):
+                raise ViewerInputError("training observation lies outside declared retained source segments")
+            for segment_index, (start, end) in enumerate(ranges):
+                def selected(ref: RecordRef, start: int | None = start, end: int | None = end) -> bool:
+                    return (start is None or start <= ref.tick) and (end is None or ref.tick < end)
+
+                anchors = tuple(ref for ref in generation_anchors if selected(ref))
+                if not anchors:
+                    continue
+                # Each retained interval starts fresh: neither action, observation
+                # nor camera hold may bridge removed source time.
+                segment_cameras = {
+                    name: {generation: tuple(ref for ref in values.get(generation, ()) if selected(ref))}
+                    for name, values in camera_refs.items()
+                }
+                steps = self._project_generation(
+                    generation,
+                    anchors,
+                    contract,
+                    tuple(record for record in observation_records.get(generation, ()) if selected(record.ref)),
+                    tuple(record for record in control_records.get(generation, ()) if selected(record.ref)),
+                    cameras,
+                    segment_cameras,
+                    cancelled=cancelled,
+                )
+                suffix = f":segment-{segment_index}" if segments is not None else ""
+                # Recording boundaries are not task-success/failure labels.
+                episodes.append(
+                    TrainingEpisode(
+                        episode_index=len(episodes),
+                        episode_id=f"{run_id}:generation-{generation}{suffix}",
+                        generation=generation,
+                        steps=steps,
+                        terminal=False,
+                        truncated=True,
+                    )
+                )
+                emitted += len(steps)
         truncated = limit_truncated or any(episode.truncated for episode in episodes)
         return TrainingDataset(
             schema_version=_SCHEMA_VERSION,
@@ -374,7 +393,51 @@ def project_training_episodes(
     )
 
 
-def _projection_contract(manifest: Mapping[str, object]) -> _ProjectionContract:
+def _retained_source_segments(
+    manifest: Mapping[str, object], maximum: int,
+) -> dict[int, tuple[tuple[int, int], ...]] | None:
+    """Read the versioned source-time selection without deriving cuts from gaps."""
+    source = manifest.get("source_data")
+    if source is None:
+        return None
+    if (not isinstance(source, Mapping) or source.get("schema") != "fastsim-replay-source-data/1"
+            or source.get("mode") != "retained_frames"):
+        raise ViewerInputError("unsupported retained source_data contract")
+    compact = source.get("timeline") == "compact"
+    if source.get("timeline") not in (None, "source", "compact"):
+        raise ViewerInputError("unsupported retained source timeline")
+    values = _strict_mappings(source.get("segments"), "source_data.segments")
+    if not values or len(values) > maximum:
+        raise ViewerLimitError("retained source segments must be nonempty and within the record limit")
+    grouped: dict[int, list[tuple[int, int]]] = {}
+    for value in values:
+        generation, start, end = (value.get(key) for key in ("generation", "start_tick", "end_tick_exclusive"))
+        if any(type(item) is not int or item < 0 for item in (generation, start, end)):
+            raise ViewerInputError("retained source segment must have nonnegative generation and increasing ticks")
+        generation, start, end = cast(int, generation), cast(int, start), cast(int, end)
+        if end <= start:
+            raise ViewerInputError("retained source segment must have nonnegative generation and increasing ticks")
+        for key in ("start_sim_time_s", "end_sim_time_s_exclusive"):
+            if key in value and (not _finite(value[key]) or cast(float, value[key]) < 0):
+                raise ViewerInputError("retained source segment timestamps must be finite and nonnegative")
+        grouped.setdefault(generation, []).append((start, end))
+    result: dict[int, tuple[tuple[int, int], ...]] = {}
+    for generation, intervals in grouped.items():
+        merged: list[tuple[int, int]] = []
+        for start, end in sorted(intervals):
+            if merged and start < merged[-1][1]:
+                raise ViewerInputError("retained source segments overlap")
+            if merged and start == merged[-1][1] and not compact:
+                merged[-1] = (merged[-1][0], end)
+            else:
+                merged.append((start, end))
+        result[generation] = tuple(merged)
+    return result
+
+
+def _projection_contract(
+    manifest: Mapping[str, object], *, recorded_axes_only: bool = False,
+) -> _ProjectionContract:
     raw_targets = manifest.get("control_targets")
     targets = _strict_mappings(raw_targets, "FSR manifest control_targets")
     physical: dict[tuple[str, str], dict[str, object]] = {}
@@ -457,6 +520,8 @@ def _projection_contract(manifest: Mapping[str, object]) -> _ProjectionContract:
     for entity in entities:
         physical_names = {name for candidate, name in physical if candidate == entity}
         descriptors = descriptor_by_entity.get(entity, [])
+        if recorded_axes_only and not descriptors:
+            continue
         aggregate = [item for item in descriptors if item.get("key") == "robot.joint_position"]
         per_axis = [item for item in descriptors if item.get("key") != "robot.joint_position"]
         if bool(aggregate) == bool(per_axis):
@@ -519,12 +584,14 @@ def _projection_contract(manifest: Mapping[str, object]) -> _ProjectionContract:
                 observed_names.add(joint_name)
                 by_index[joint_index] = (joint_name, descriptor)
                 descriptor_by_name[joint_name] = descriptor
-            if observed_names != physical_names or set(by_index) != set(range(len(physical_names))):
+            if not recorded_axes_only and (
+                observed_names != physical_names or set(by_index) != set(range(len(physical_names)))
+            ):
                 raise ViewerInputError(
                     f"entity {entity!r} per-axis observations must cover every physical joint "
                     "with contiguous joint_index provenance"
                 )
-            ordered = [(by_index[index][0], index) for index in range(len(physical_names))]
+            ordered = [(by_index[index][0], index) for index in sorted(by_index)]
 
         entity_start = len(training_axes)
         for name, joint_index in ordered:
@@ -580,11 +647,13 @@ def _projection_contract(manifest: Mapping[str, object]) -> _ProjectionContract:
     command_units: dict[tuple[str, str, str, str], str] = {}
     for (entity, group, space), declaration in declared.items():
         for name, unit in declaration:
+            if (entity, name) not in physical_index:
+                continue
             command_key = (entity, group, space, name)
             command_indices[command_key] = physical_index[(entity, name)]
             command_units[command_key] = unit
     entity_axis_names = {
-        entity: frozenset(name for candidate, name in physical if candidate == entity) for entity in entities
+        entity: frozenset(name for candidate, name in physical_index if candidate == entity) for entity in entities
     }
     return _ProjectionContract(
         axes=tuple(training_axes),
@@ -974,6 +1043,11 @@ def _apply_control(
         for axis_name, raw_value, unit in zip(axis_values, command_values, command_units, strict=True):
             if not isinstance(axis_name, str) or not _finite(raw_value) or not isinstance(unit, str):
                 raise ViewerInputError(f"applied position control for {entity}/{group} has invalid axis data")
+            if (axis_name in contract.resource_axes.get(resource_key, ())
+                    and axis_name not in contract.entity_axis_names.get(entity, ())):
+                # Retained-source recordings may expose only selected observed
+                # axes. Do not invent state/action for other declared joints.
+                continue
             command_key = (entity, group, space, axis_name)
             index = contract.command_indices.get(command_key)
             expected_unit = contract.command_units.get(command_key)

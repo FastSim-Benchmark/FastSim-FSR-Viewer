@@ -12,11 +12,12 @@ import stat
 import struct
 import threading
 import zlib
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import wraps
+from io import BytesIO
 from itertools import islice
 from pathlib import Path
 from typing import Any, BinaryIO, Concatenate, ParamSpec, Protocol, TypeVar, cast
@@ -129,6 +130,8 @@ class FSRDocument:
         self._geometry_index_cache: dict[str, Any] | None = None
         self._typed_reader: FSRTypedReader | None = None
         self._frame_cache: PreparedFrameCache | None = None
+        self._preview_cache: OrderedDict[tuple[int, int, int], tuple[bytes, dict[str, Any]]] = OrderedDict()
+        self._preview_cache_bytes = 0
         self._clock_domain_cache: dict[str, Any] | None = None
         self._io_lock = threading.RLock()
         self._index_lock = self._io_lock
@@ -140,13 +143,15 @@ class FSRDocument:
         self._closed = False
 
     @classmethod
-    def open(cls, path: str | os.PathLike[str], *, limits: ViewerLimits | None = None) -> FSRDocument:
+    def open(cls, path: str | os.PathLike[str], *, limits: ViewerLimits | None = None,
+             validation: str = "full") -> FSRDocument:
         effective = limits or ViewerLimits()
         candidate = Path(path)
         index_port: BinaryIO | None = None
         try:
             index_port, index_stat = _open_regular(candidate, max_bytes=effective.max_file_bytes)
-            reader = FSRReader(index_port, limits=effective.fsr_limits())
+            reader = (FSRReader(index_port, limits=effective.fsr_limits()) if validation == "full"
+                      else FSRReader(index_port, limits=effective.fsr_limits(), validation=validation))
             return cls(
                 candidate,
                 index_port,
@@ -339,6 +344,17 @@ class FSRDocument:
                 inspected += 1
                 if isinstance(decoded, FSRRenderStateFrame) and decoded.geometry_transforms is not None:
                     snapshot = decoded.geometry_transforms
+                    source_data = self._reader.manifest.get("source_data")
+                    if (isinstance(source_data, Mapping)
+                            and source_data.get("schema") == "fastsim-replay-source-data/1"
+                            and source_data.get("timeline") == "compact"
+                            and source_data.get("payload_clock") == "source"):
+                        # Native payload clocks are provenance in compact output;
+                        # the validated record envelope is the playback clock.
+                        if ref.sim_time_s is None:
+                            raise ViewerInputError("compact geometry record has no output timestamp")
+                        return replace(snapshot, generation=ref.generation, sim_tick=ref.tick,
+                                       sim_time_s=ref.sim_time_s)
                     # An asynchronous service may sample after its callback's
                     # envelope tick. Respect the geometry's actual source clock.
                     if snapshot.generation == generation and snapshot.sim_tick <= tick:
@@ -389,7 +405,8 @@ class FSRDocument:
             "schema": "fastsim-fsr-viewer-inspect/1",
             "file": {"name": self.name, "size_bytes": self._reader.file_size},
             "integrity": {
-                "validated": True,
+                "validated": getattr(self._reader, "validation_scope", "full") == "full",
+                "validation_scope": getattr(self._reader, "validation_scope", "full"),
                 "format": footer.format,
                 "binary_version": list(footer.binary_version),
                 "canonical_profile": footer.canonical_profile,
@@ -1132,6 +1149,9 @@ class FSRDocument:
         sim_time_s: float | None = None,
         mode: str = "at_or_before",
         compression_level: int = 1,
+        native_encoding: bool = False,
+        max_width: int | None = None,
+        jpeg_quality: int = 75,
     ) -> tuple[bytes, dict[str, Any]]:
         stream_id = self._camera_stream(camera, "rgb").stream_id
         with self._typed_lock:
@@ -1140,8 +1160,34 @@ class FSRDocument:
             )
         if ref is None or ref.generation != generation:
             raise KeyError((camera, generation, tick, sim_time_s))
+        if max_width is not None:
+            if type(max_width) is not int or not 1 <= max_width <= 4096:
+                raise ValueError("max_width must be an integer in [1,4096]")
+            if type(jpeg_quality) is not int or not 1 <= jpeg_quality <= 95:
+                raise ValueError("jpeg_quality must be an integer in [1,95]")
+            preview_key = (ref.record_sequence, max_width, jpeg_quality)
+            with self._typed_lock:
+                cached_preview = self._preview_cache.get(preview_key)
+                if cached_preview is not None:
+                    self._preview_cache.move_to_end(preview_key)
+                    return cached_preview[0], dict(cached_preview[1])
+        stream = self._streams[stream_id]
+        if stream.payload_codec == "jpeg-rgb24-srgb" and max_width is not None:
+            # Only indexed byte access needs the shared seek lock. JPEG header
+            # checks, draft decode and resize run independently per request.
+            with self._typed_lock:
+                jpeg = self._reader.read_payload(ref)
+            payload, width, height = _jpeg_preview_bytes(
+                jpeg, stream, max_width=max_width, quality=jpeg_quality, max_pixels=self._limits.max_image_pixels)
+            metadata = {"kind": "rgb", "stream_id": stream_id, **_clock_json(ref),
+                        "source_sequence": ref.source_sequence, "content_type": "image/jpeg",
+                        "width": width, "height": height}
+            if max_width is not None:
+                metadata["encoding_tag"] = f"-preview-{max_width}-q{jpeg_quality}"
+                self._cache_preview(preview_key, payload, metadata)
+            return payload, dict(metadata)
         codec_settings = {"compression_level": compression_level}
-        cache = self._frame_cache if compression_level == 1 else None
+        cache = self._frame_cache if compression_level == 1 and not native_encoding and max_width is None else None
         if cache is not None:
             prepared = cache.get(
                 self.file_sha256,
@@ -1155,6 +1201,31 @@ class FSRDocument:
         if not isinstance(record.decoded, RGBFrame):
             raise ViewerInputError(f"camera stream {stream_id!r} did not decode to RGB24")
         frame = record.decoded
+        if max_width is not None:
+            from PIL import Image
+
+            width = min(frame.width, max_width)
+            height = max(1, round(frame.height * width / frame.width))
+            output = BytesIO()
+            with Image.frombytes("RGB", (frame.width, frame.height), frame.pixels_rgb24) as full:
+                if (width, height) == full.size:
+                    full.save(output, format="JPEG", quality=jpeg_quality)
+                else:
+                    with full.resize((width, height), Image.Resampling.BILINEAR) as scaled:
+                        scaled.save(output, format="JPEG", quality=jpeg_quality)
+            payload = output.getvalue()
+            metadata = {"kind": record.kind, "stream_id": record.stream.stream_id,
+                        **_clock_json(record.ref), "source_sequence": ref.source_sequence,
+                        "content_type": "image/jpeg", "width": width, "height": height,
+                        "encoding_tag": f"-preview-{max_width}-q{jpeg_quality}"}
+            self._cache_preview(preview_key, payload, metadata)
+            return payload, dict(metadata)
+        if native_encoding and record.stream.payload_codec == "jpeg-rgb24-srgb":
+            with self._typed_lock:
+                payload = self._reader.read_payload(ref)
+            return payload, {"kind": record.kind, "stream_id": record.stream.stream_id,
+                             **_clock_json(record.ref), "source_sequence": ref.source_sequence,
+                             "content_type": "image/jpeg"}
         png = encode_rgb24_png(
             frame.width,
             frame.height,
@@ -1178,6 +1249,17 @@ class FSRDocument:
                 codec_settings=codec_settings,
             )
         return png, metadata
+
+    def _cache_preview(self, key: tuple[int, int, int], payload: bytes, metadata: dict[str, Any]) -> None:
+        with self._typed_lock:
+            prior = self._preview_cache.pop(key, None)
+            if prior is not None:
+                self._preview_cache_bytes -= len(prior[0])
+            self._preview_cache[key] = (payload, metadata)
+            self._preview_cache_bytes += len(payload)
+            while len(self._preview_cache) > 256 or self._preview_cache_bytes > 16 << 20:
+                _, evicted = self._preview_cache.popitem(last=False)
+                self._preview_cache_bytes -= len(evicted[0])
 
     @_leased
     def prepare_frame_cache(
@@ -2051,3 +2133,45 @@ def _decimate_comparison_samples(samples: list[dict[str, Any]], pixels: int) -> 
 
 
 __all__ = ("FSRDocument",)
+
+
+def _jpeg_preview_bytes(
+    payload: bytes, stream: StreamDefinition, *, max_width: int | None, quality: int, max_pixels: int,
+) -> tuple[bytes, int, int]:
+    """Inspect dimensions, then decode only the preview resolution outside file locks."""
+    from PIL import Image, UnidentifiedImageError
+
+    shape = stream.attributes.get("shape")
+    if (not isinstance(shape, (list, tuple)) or len(shape) != 3 or shape[2] != 3
+            or any(type(v) is not int or v <= 0 for v in shape)):
+        raise ViewerInputError("RGB stream shape must be [height,width,3]")
+    height, width = shape[:2]
+    if width * height > max_pixels:
+        raise ViewerLimitError("camera image exceeds configured pixel limit")
+    for key, expected in (("dtype", "uint8"), ("layout", "HWC"), ("color_space", "srgb")):
+        if stream.attributes.get(key) != expected:
+            raise ViewerInputError(f"RGB stream {key} must be {expected}")
+    prefix = "FSR typed payload could not be decoded safely: "
+    try:
+        with Image.open(BytesIO(payload)) as image:
+            if image.format != "JPEG":
+                raise ViewerInputError(prefix + f"JPEG RGB codec received {image.format} image data")
+            if image.size != (width, height):
+                raise ViewerInputError(prefix + "compressed RGB dimensions differ from declared dimensions")
+            if image.mode != "RGB":
+                raise ViewerInputError(prefix + f"compressed RGB image mode must be RGB, got {image.mode}")
+            if max_width is None:
+                return payload, width, height
+            target_width = min(width, max_width)
+            target_height = max(1, round(height * target_width / width))
+            image.draft("RGB", (target_width, target_height))
+            image.load()
+            output = BytesIO()
+            if image.size == (target_width, target_height):
+                image.save(output, format="JPEG", quality=quality)
+            else:
+                with image.resize((target_width, target_height), Image.Resampling.BILINEAR) as scaled:
+                    scaled.save(output, format="JPEG", quality=quality)
+            return output.getvalue(), target_width, target_height
+    except (Image.DecompressionBombError, UnidentifiedImageError, OSError, SyntaxError, ValueError) as error:
+        raise ViewerInputError(prefix + "JPEG RGB payload is invalid") from error

@@ -10,8 +10,10 @@ import selectors
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -270,21 +272,9 @@ def export_lerobot_v3(
     report(runtime, 0.25, "LeRobot tabular data written")
 
     if cameras:
-        decoder = EpisodeProjection(document)
-        for camera_index, camera in enumerate(cameras):
-            path = destination / "videos" / camera_keys[camera.camera_name] / "chunk-000" / "file-000.mp4"
-            _write_camera_video(
-                decoder,
-                dataset.episodes,
-                camera,
-                path,
-                fps=fps,
-                crf=_integer_option(settings, "video_crf", default=18, minimum=0, maximum=51),
-                runtime=runtime,
-                output_root=destination,
-                progress_start=0.25 + 0.70 * camera_index / len(cameras),
-                progress_span=0.70 / len(cameras),
-            )
+        _write_camera_videos(document, dataset, cameras, camera_keys, destination,
+                             fps=fps, crf=_integer_option(settings, "video_crf", default=18, minimum=0, maximum=51),
+                             runtime=runtime)
 
     manifest = _manifest(
         dataset,
@@ -926,6 +916,65 @@ def _write_episodes_parquet(
     enforce_tree_limit(runtime, root)
 
 
+def _write_camera_videos(
+    document: FSRDocument, dataset: TrainingDataset, cameras: Sequence[CameraDescriptor],
+    camera_keys: Mapping[str, str], destination: Path, *, fps: int, crf: int,
+    runtime: TrainingExportRuntime | None,
+) -> None:
+    """Encode at most three independent views with bounded threads and one budget."""
+    workers = min(3, len(cameras))
+    decoder = EpisodeProjection(document)
+    paths = [destination / "videos" / camera_keys[c.camera_name] / "chunk-000" / "file-000.mp4" for c in cameras]
+    base_bytes = enforce_tree_limit(runtime, destination) if runtime is not None else 0
+    stopped = threading.Event()
+    lock = threading.RLock()
+    fractions = [0.0] * len(cameras)
+
+    def budget(reserve: int) -> int:
+        with lock:
+            checkpoint(runtime)
+            total = base_bytes
+            for path in paths:
+                with suppress(FileNotFoundError):
+                    total += path.stat().st_size
+            if runtime is not None:
+                # Reserve headroom for every active encoder, not only this one.
+                runtime.enforce_bytes(total + reserve * workers)
+            return total
+
+    def encode(index: int) -> None:
+        def cancelled() -> bool:
+            return stopped.is_set() or (runtime is not None and runtime.cancelled is not None and runtime.cancelled())
+
+        def progress(value: float, detail: str) -> None:
+            with lock:
+                fractions[index] = max(fractions[index], value)
+                report(runtime, .25 + .70 * sum(fractions) / len(cameras), detail)
+
+        child = TrainingExportRuntime(max_bytes=runtime.max_bytes if runtime is not None else (1 << 63) - 1,
+                                      cancelled=cancelled, progress=progress)
+        try:
+            _write_camera_video(decoder, dataset.episodes, cameras[index], paths[index],
+                                fps=fps, crf=crf, runtime=child, output_root=destination,
+                                progress_start=0.0, progress_span=1.0,
+                                shared_budget=budget if workers > 1 else None, encoder_threads=4)
+        except BaseException:
+            stopped.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fsr-video") as executor:
+        futures = [executor.submit(encode, index) for index in range(len(cameras))]
+        try:
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            stopped.set()
+            for future in futures:
+                future.cancel()
+            raise
+    enforce_tree_limit(runtime, destination)
+
+
 def _write_camera_video(
     decoder: EpisodeProjection,
     episodes: Sequence[TrainingEpisode],
@@ -938,6 +987,8 @@ def _write_camera_video(
     output_root: Path,
     progress_start: float,
     progress_span: float,
+    shared_budget: Callable[[int], int] | None = None,
+    encoder_threads: int = 4,
 ) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -951,11 +1002,9 @@ def _write_camera_video(
         raise ViewerInputError("LeRobotDataset video export contains no transition frames")
     frame_bytes = camera.width * camera.height * 3
     frame_growth_bound = frame_bytes * 2 + _VIDEO_FRAME_OVERHEAD_BYTES
-    current_size = _admit_growth(
-        runtime,
-        output_root,
-        maximum_growth_bytes=frame_growth_bound,
-    )
+    current_size = (shared_budget(frame_growth_bound) if shared_budget is not None else _admit_growth(
+        runtime, output_root, maximum_growth_bytes=frame_growth_bound,
+    ))
     command = [
         ffmpeg,
         "-hide_banner",
@@ -977,6 +1026,8 @@ def _write_camera_video(
         "libx264",
         "-preset",
         "fast",
+        "-threads",
+        str(encoder_threads),
         "-tune",
         "zerolatency",
         "-crf",
@@ -992,6 +1043,18 @@ def _write_camera_video(
         command.extend(["-fs", str(runtime.max_bytes - current_size)])
     command.extend(["-frames:v", str(total), str(path)])
     completed = 0
+    previous_ref = None
+    previous_frame = None
+    # Other files are immutable while this one encoder runs. Account for this
+    # video incrementally instead of walking/stat-ing the whole tree per frame.
+    def check_video_growth(reserve: int = 0) -> None:
+        checkpoint(runtime)
+        if shared_budget is not None:
+            shared_budget(reserve)
+        elif runtime is not None:
+            size = path.stat().st_size if path.exists() else 0
+            runtime.enforce_bytes(current_size + size + reserve)
+
     with tempfile.TemporaryFile() as error_file:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=error_file)
         assert process.stdin is not None
@@ -1001,13 +1064,13 @@ def _write_camera_video(
                 for frame_index in range(len(episode.steps) - 1):
                     step = episode.steps[frame_index]
                     checkpoint(runtime)
-                    _admit_growth(
-                        runtime,
-                        output_root,
-                        maximum_growth_bytes=frame_growth_bound,
-                    )
+                    check_video_growth(frame_growth_bound)
                     ref = _camera_ref(step, camera.camera_name)
-                    frame = decoder.camera_rgb_frame(ref)
+                    if ref == previous_ref and previous_frame is not None:
+                        frame = previous_frame
+                    else:
+                        frame = decoder.camera_rgb_frame(ref)
+                        previous_ref, previous_frame = ref, frame
                     if (
                         frame.width != camera.width
                         or frame.height != camera.height
@@ -1020,7 +1083,7 @@ def _write_camera_video(
                     _write_cancellable(process, frame.pixels_rgb24, runtime)
                     checkpoint(runtime)
                     completed += 1
-                    enforce_tree_limit(runtime, output_root)
+                    check_video_growth()
                     if completed % 8 == 0 or completed == total:
                         report(
                             runtime,

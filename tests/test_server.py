@@ -134,6 +134,7 @@ def test_geometry_http_api_reports_absence_and_serves_recorded_assets(tmp_path: 
 
 
 @pytest.mark.parametrize("encoding", ("jpeg", "png"))
+@pytest.mark.parametrize("sized", (False, True))
 @pytest.mark.parametrize(("defect", "codec_detail"), COMPRESSED_RGB_FAILURES)
 def test_compressed_camera_decode_failure_is_a_structured_http_response_and_service_stays_connected(
     tmp_path: Path,
@@ -141,6 +142,7 @@ def test_compressed_camera_decode_failure_is_a_structured_http_response_and_serv
     encoding: str,
     defect: str,
     codec_detail: str,
+    sized: bool,
 ) -> None:
     source = write_fixture(
         tmp_path / f"{encoding}-{defect}.fsr",
@@ -151,7 +153,8 @@ def test_compressed_camera_decode_failure_is_a_structured_http_response_and_serv
     service.start()
     try:
         with pytest.raises(urllib.error.HTTPError) as caught:
-            request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact")
+            request(service, "/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact"
+                    + ("&max_width=2" if sized else ""))
         error = caught.value
         try:
             assert error.code == 422
@@ -227,7 +230,7 @@ def test_async_export_job_publishes_a_reopenable_fsr_subset(tmp_path: Path) -> N
         service.close()
 
 
-def test_async_export_download_honors_http_response_byte_limit(tmp_path: Path, monkeypatch) -> None:
+def test_async_export_download_honors_export_byte_limit(tmp_path: Path, monkeypatch) -> None:
     document = FSRDocument.open(write_fixture(tmp_path / "run.fsr"))
     service = ViewerService(document, token=TOKEN)
 
@@ -236,7 +239,7 @@ def test_async_export_download_honors_http_response_byte_limit(tmp_path: Path, m
         assert job_id == "complete"
         yield (
             io.BytesIO(b"not-streamed"),
-            document.limits.max_http_response_bytes + 1,
+            document.limits.max_export_bytes + 1,
             "application/zip",
             "result.zip",
         )
@@ -253,7 +256,7 @@ def test_async_export_download_honors_http_response_byte_limit(tmp_path: Path, m
         finally:
             error.close()
         assert payload["error"]["code"] == "INVALID_REQUEST"
-        assert "HTTP response limit" in payload["error"]["message"]
+        assert "export byte limit" in payload["error"]["message"]
     finally:
         service.close()
 
@@ -558,5 +561,100 @@ def test_ipv6_loopback_listener_and_own_url_are_consistent(tmp_path: Path) -> No
         response.read()
         connection.close()
         assert service.url.startswith("http://[::1]:")
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("size, expected", [(8192, "completed"), (32769, "failed")])
+def test_disk_export_uses_export_cap_independently_of_http_cap(tmp_path: Path, monkeypatch, size, expected) -> None:
+    from fastsim_fsr_viewer import ViewerLimits
+    limits = ViewerLimits(max_http_response_bytes=4096, max_export_bytes=32768)
+    document = FSRDocument.open(write_fixture(tmp_path / "limits.fsr"), limits=limits)
+    service = ViewerService(document, token=TOKEN)
+    payload = b"x" * size
+    monkeypatch.setattr(service._jobs, "_write", lambda job, output: output.write_bytes(payload))
+    service.start()
+    try:
+        with post_json(service, "/api/v1/export-jobs", {"format": "fsr", "streams": ["observations.numeric"], "limit": 10}) as response:
+            job = json.load(response)
+        for _ in range(100):
+            with request(service, f"/api/v1/export-jobs/{job['id']}") as response:
+                job = json.load(response)
+            if job["status"] in ("completed", "failed"):
+                break
+            time.sleep(.01)
+        assert job["status"] == expected
+        if expected == "completed":
+            with request(service, f"/api/v1/export-jobs/{job['id']}/download") as response:
+                assert response.read() == payload
+        else:
+            assert "export byte limit" in job["error"]
+        assert document.limits.max_http_response_bytes == 4096
+        assert document.limits.max_training_input_bytes == 256 << 20
+    finally:
+        service.close()
+
+
+def test_jpeg_playback_preserves_source_bytes_and_explicit_png(tmp_path: Path) -> None:
+    source = write_fixture(tmp_path / 'jpeg.fsr', rgb_encoding='jpeg')
+    document = FSRDocument.open(source)
+    ref = document.record_refs('cameras.overview.rgb', query=server_module.RangeQuery(generation=1, start_tick=2, end_tick=2), limit=1)[0]
+    original = document._reader.read_payload(ref)
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    try:
+        route = '/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact'
+        with request(service, route) as response:
+            assert response.headers['Content-Type'] == 'image/jpeg'
+            assert response.read() == original
+            jpeg_etag = response.headers['ETag']
+        with request(service, route + '&format=png') as response:
+            assert response.headers['Content-Type'] == 'image/png'
+            assert response.read().startswith(b'\x89PNG')
+            assert response.headers['ETag'] != jpeg_etag
+    finally:
+        service.close()
+
+
+def test_sized_jpeg_preview_is_cached_bounded_and_keeps_native_output(tmp_path: Path, monkeypatch) -> None:
+    from PIL import Image
+    source = write_fixture(tmp_path / 'preview.fsr', rgb_encoding='jpeg')
+    document = FSRDocument.open(source)
+    calls = []
+    original_read = document._reader.read_payload
+    def read(ref):
+        calls.append(ref)
+        return original_read(ref)
+    monkeypatch.setattr(document._reader, 'read_payload', read)
+    def forbidden_decode(ref):
+        raise AssertionError('sized JPEG must not decode full RGB under the document lock')
+    monkeypatch.setattr(document, '_decode_ref', forbidden_decode)
+    def forbidden_hash(self):
+        raise AssertionError('preview must not hash the full recording')
+    monkeypatch.setattr(FSRDocument, 'file_sha256', property(forbidden_hash))
+    service = ViewerService(document, token=TOKEN)
+    service.start()
+    try:
+        route = '/api/v1/frame?camera=overview&generation=1&tick=2&mode=exact&max_width=2'
+        with request(service, route) as response:
+            first = response.read();etag = response.headers['ETag']
+            assert response.headers['X-FSR-Image-Width'] == '2'
+            assert response.headers['Content-Type'] == 'image/jpeg'
+        with Image.open(io.BytesIO(first)) as image:
+            assert image.width == 2
+        with request(service, route) as response:
+            assert response.read() == first
+        assert len(calls) == 1
+        with request(service, route + '&jpeg_quality=60') as response:
+            assert response.headers['ETag'] != etag
+        assert len(calls) == 2
+        for width in range(1, 260):
+            document.camera_frame('overview', generation=1, tick=2, mode='exact', max_width=width)
+        assert len(document._preview_cache) <= 256
+        assert document._preview_cache_bytes <= 16 << 20
+        with pytest.raises(urllib.error.HTTPError) as caught:
+            request(service, route + '&jpeg_quality=100')
+        assert caught.value.code == 400
+        caught.value.close()
     finally:
         service.close()
