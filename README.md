@@ -46,7 +46,7 @@ git clone https://github.com/FastSim-Benchmark/FastSim-FSR-Viewer.git
 python -m pip install ./FastSim-FSR-Viewer
 ```
 
-Viewer `0.2.0a8` pins `fastsim-recording-format[images]==0.3.3`. It reads the current
+Viewer `0.2.0a8` pins `fastsim-recording-format[images]==0.3.4`. It reads the current
 binary 1.2 structural profile and the earlier binary 1.1 fast and binary 1.0 strong
 profiles. The format package owns profile-aware container validation, the indexed
 reader, and simulator-free typed decoding. The Viewer gives the typed decoder that
