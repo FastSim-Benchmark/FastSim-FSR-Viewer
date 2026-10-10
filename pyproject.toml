@@ -11,7 +11,7 @@ requires-python = ">=3.11,<3.13"
 license = "LicenseRef-Pending"
 authors = [{ name = "Hofee", email = "lexhofee@gmail.com" }]
 dependencies = [
-  "fastsim-recording-format[images]==0.3.4",
+  "fastsim-recording-format[images]==0.3.6",
 ]
 
 [project.optional-dependencies]
