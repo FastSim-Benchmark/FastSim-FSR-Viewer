@@ -365,6 +365,12 @@ Timeline/Curves 中整条轨道的显示，不会删除 FSR 数据，也不会�
 - macOS 与 Windows 原生文件关联包；
 - 在已经打开的浏览器页面中拖入文件；
 - 两份 FSR 的同步对比。
-- 由仓库所有者确定项目许可证；在决策之前，包元数据保持 `LicenseRef-Pending`。
 
+
+## License
+
+Project owned and contributed code is licensed under the MIT License.
+See the LICENSE file.
+Third party content and dependencies remain subject to their respective licenses.
+aaaaaaaaaaaa MIT aaa,aa aLICENSEaaLICENSEa.aaaaaaaaaaaaaaaa.
 这些门禁不需要修改 FSR 格式。两份 FSR 对比会作为后续兼容版本实现。
