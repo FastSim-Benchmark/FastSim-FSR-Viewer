@@ -372,5 +372,3 @@ Timeline/Curves 中整条轨道的显示，不会删除 FSR 数据，也不会�
 Project owned and contributed code is licensed under the MIT License.
 See the LICENSE file.
 Third party content and dependencies remain subject to their respective licenses.
-aaaaaaaaaaaa MIT aaa,aa aLICENSEaaLICENSEa.aaaaaaaaaaaaaaaa.
-这些门禁不需要修改 FSR 格式。两份 FSR 对比会作为后续兼容版本实现。
