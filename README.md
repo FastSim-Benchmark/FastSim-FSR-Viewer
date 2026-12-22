@@ -418,8 +418,6 @@ The following remain release gates rather than completed claims:
 - native macOS and Windows file association packages;
 - drag-and-drop of a file into an already open browser session;
 - synchronized two-FSR comparison.
-- selection of a project license by the repository owner; package metadata remains
-  `LicenseRef-Pending` until that decision is made.
 
 Those gates do not require changes to the FSR format. Two-FSR comparison is reserved
 for a later compatible release.
@@ -480,3 +478,7 @@ Sized JPEG previews use header-validated Pillow draft decoding at the requested
 resolution. Payload reads remain serialized on the pinned file handle, while
 image processing runs outside that lock; full-size typed image decoding and the
 training export path remain unchanged.
+
+## License
+
+Project code is licensed under the MIT License. Third-party content and dependencies are subject to their respective licenses.
